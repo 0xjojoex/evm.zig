@@ -152,6 +152,26 @@ pub const SetCode = struct {
     pub const Rlp = rlp.Struct(@This(), .{ .access_list = AccessList });
 };
 
+/// EIP-8141 frame transaction, type 6: its RLP body, kept whole. The frame
+/// transaction format is still moving, so this form does not split it into
+/// fields; `transaction.raw` decodes it for execution. Experimental with
+/// `eth.bogota`.
+pub const Frame = struct {
+    body: rlp.Item,
+
+    pub const Rlp = rlp.Mapped(Frame, rlp.Raw, struct {
+        pub fn toWire(value: Frame) rlp.Item {
+            return value.body;
+        }
+
+        pub fn fromWire(body: rlp.Item) Frame {
+            return .{ .body = body };
+        }
+
+        pub fn deinit(_: std.mem.Allocator, _: *Frame) void {}
+    });
+};
+
 /// A signed transaction of any kind. Slices are borrowed when encoding; after
 /// `decodeAlloc` they are owned by the value, except `input`, which borrows
 /// the decoded bytes.
@@ -161,6 +181,7 @@ pub const Envelope = union(tx.TxKind) {
     dynamic_fee: DynamicFee,
     blob: Blob,
     set_code: SetCode,
+    frame: Frame,
 
     /// The EIP-2718 type byte, or null for a legacy transaction.
     pub fn typeId(self: Envelope) ?u8 {
@@ -170,6 +191,7 @@ pub const Envelope = union(tx.TxKind) {
             .dynamic_fee => type_id.dynamic_fee,
             .blob => type_id.blob,
             .set_code => type_id.set_code,
+            .frame => type_id.frame,
         };
     }
 
@@ -223,6 +245,11 @@ pub const Envelope = union(tx.TxKind) {
                 type_id.blob => .{ .blob = try rlp.decodeAlloc(Blob, allocator, typed.payload) },
                 type_id.set_code => .{
                     .set_code = try rlp.decodeAlloc(SetCode, allocator, typed.payload),
+                },
+                type_id.frame => frame: {
+                    const value = try rlp.decodeAlloc(Frame, allocator, typed.payload);
+                    if (value.body.kind() != .list) return error.InvalidTransactionEnvelope;
+                    break :frame .{ .frame = value };
                 },
                 else => error.UnsupportedTransactionType,
             },
@@ -293,6 +320,7 @@ const TestSigner = struct {
                 legacy.r = signature.r;
                 legacy.s = signature.s;
             },
+            .frame => unreachable,
             inline else => |*typed| {
                 typed.y_parity = signature.y_parity;
                 typed.r = signature.r;
@@ -347,6 +375,7 @@ fn expectProjection(value: Envelope, actual: tx.Transaction, sender: Address) !v
     try testing.expectEqual(std.meta.activeTag(value), actual.kind);
     try testing.expectEqual(sender, actual.sender);
     switch (value) {
+        .frame => unreachable,
         inline else => |body| {
             try testing.expectEqual(@as(u256, body.nonce), actual.nonce.?);
             try testing.expectEqual(body.gas_limit, actual.gas_limit);
