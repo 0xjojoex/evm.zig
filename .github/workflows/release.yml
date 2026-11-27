@@ -1,0 +1,296 @@
+# evmz package releases: `vX.Y.Z` for the root Zig package. Guest ELFs have
+# their own tags and workflow (`guest-release.yml`). See RELEASING.md.
+name: Package release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: X.Y.Z, equal to the root build.zig.zon .version
+        required: true
+        type: string
+      mode:
+        description: qualify runs every gate; stage also tags the commit and drafts the release; publish publishes the draft
+        required: true
+        default: qualify
+        type: choice
+        options:
+          - qualify
+          - stage
+          - publish
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-release-${{ inputs.version }}
+  cancel-in-progress: false
+
+env:
+  VERSION: ${{ inputs.version }}
+  TAG: v${{ inputs.version }}
+
+jobs:
+  verify:
+    name: Verify release commit
+    if: inputs.mode != 'publish'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Check ref, version, changelog, and tag
+        run: |
+          set -euo pipefail
+          test "${GITHUB_REF}" = refs/heads/main || {
+            echo "package releases are cut from main, not ${GITHUB_REF}" >&2
+            exit 1
+          }
+          .github/scripts/package-release-check.sh "${VERSION}" "${RUNNER_TEMP}/changelog.md"
+          # A rerun may find the tag it created; any other commit is a hard failure.
+          tagged="$(git ls-remote --tags origin "refs/tags/${TAG}" "refs/tags/${TAG}^{}" | tail -n 1 | cut -f 1)"
+          if [[ -n "${tagged}" && "${tagged}" != "${GITHUB_SHA}" ]]; then
+            echo "${TAG} already points at ${tagged}; never move a release tag" >&2
+            exit 1
+          fi
+
+  build:
+    name: Build
+    needs: verify
+    uses: ./.github/workflows/build.yml
+
+  eest:
+    name: Execution spec tests
+    needs: verify
+    uses: ./.github/workflows/eest.yml
+
+  repository:
+    name: Repository gates
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+          cache-size-limit: 512
+
+      - name: Repository CI, including the C API tests
+        run: zig build ci -j2 --summary all
+
+      - name: Install the C API
+        run: zig build c-api --summary all
+
+      - name: Core-less SSZ benchmark compiles
+        run: zig build ssz-bench --summary all -- --help
+
+      - name: Package harnesses
+        run: |
+          set -euo pipefail
+          for package in rlp mpt ssz; do
+            (cd "pkg/${package}" && zig build test --summary all)
+          done
+
+  consumer:
+    name: Package consumer fetch
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      hash: ${{ steps.consumer.outputs.hash }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+          use-cache: false
+
+      - name: Fetch and build the archived commit
+        id: consumer
+        run: |
+          set -euo pipefail
+          work="${RUNNER_TEMP}/consumer"
+          .github/scripts/package-consumer.sh "${GITHUB_SHA}" "${work}"
+          echo "hash=$(cat "${work}/hash")" >> "${GITHUB_OUTPUT}"
+          echo "Package hash: \`$(cat "${work}/hash")\`" >> "${GITHUB_STEP_SUMMARY}"
+
+  stage:
+    name: Tag and draft v${{ inputs.version }}
+    needs: [verify, build, eest, repository, consumer]
+    if: inputs.mode == 'stage'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment:
+      name: release
+      deployment: false
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+          use-cache: false
+
+      # A release tag cannot be deleted, so check the commit's archive before
+      # creating one. GitHub's commit and tag archives differ only in their
+      # top-level directory, which `zig fetch` strips.
+      - name: Check the commit archive hash
+        env:
+          EXPECTED_HASH: ${{ needs.consumer.outputs.hash }}
+        run: |
+          set -euo pipefail
+          url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/archive/${GITHUB_SHA}.tar.gz"
+          hash="$(ZIG_GLOBAL_CACHE_DIR="${RUNNER_TEMP}/zig-cache-commit" zig fetch "${url}")"
+          test -n "${EXPECTED_HASH}"
+          test "${hash}" = "${EXPECTED_HASH}" || {
+            echo "${url} hashes to ${hash}, not ${EXPECTED_HASH}" >&2
+            exit 1
+          }
+
+      - name: Create the tag
+        run: |
+          set -euo pipefail
+          tagged="$(git ls-remote --tags origin "refs/tags/${TAG}" "refs/tags/${TAG}^{}" | tail -n 1 | cut -f 1)"
+          if [[ -z "${tagged}" ]]; then
+            # The gates and the environment approval take time; refuse to tag
+            # a commit that is no longer the head of main.
+            head="$(git ls-remote origin refs/heads/main | cut -f 1)"
+            if [[ "${head}" != "${GITHUB_SHA}" ]]; then
+              echo "main moved to ${head} after ${GITHUB_SHA} was dispatched; dispatch again" >&2
+              exit 1
+            fi
+            git tag -- "${TAG}" "${GITHUB_SHA}"
+            git push origin "refs/tags/${TAG}"
+          elif [[ "${tagged}" != "${GITHUB_SHA}" ]]; then
+            echo "${TAG} already points at ${tagged}; never move a release tag" >&2
+            exit 1
+          fi
+
+      # The notes tell consumers to fetch GitHub's tag archive, so its hash must
+      # equal the hash of the archive the consumer gate built against.
+      - name: Check the tag archive hash
+        env:
+          EXPECTED_HASH: ${{ needs.consumer.outputs.hash }}
+        run: |
+          set -euo pipefail
+          url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/archive/refs/tags/${TAG}.tar.gz"
+          hash="$(ZIG_GLOBAL_CACHE_DIR="${RUNNER_TEMP}/zig-cache" zig fetch "${url}")"
+          test -n "${EXPECTED_HASH}"
+          test "${hash}" = "${EXPECTED_HASH}" || {
+            echo "${url} hashes to ${hash}, not ${EXPECTED_HASH}" >&2
+            exit 1
+          }
+          echo "URL=${url}" >> "${GITHUB_ENV}"
+
+      - name: Create or update the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HASH: ${{ needs.consumer.outputs.hash }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          changelog="${RUNNER_TEMP}/changelog.md"
+          notes="${RUNNER_TEMP}/notes.md"
+          .github/scripts/package-release-check.sh "${VERSION}" "${changelog}"
+          zig_version="$(zig version)"
+          {
+            echo "## Install"
+            echo ""
+            echo "Requires Zig ${zig_version%.*}.x."
+            echo ""
+            echo '```sh'
+            echo "zig fetch --save ${URL}"
+            echo '```'
+            echo ""
+            echo "Package hash: \`${HASH}\`"
+            echo ""
+            echo "## Changes"
+            echo ""
+            cat "${changelog}"
+            echo ""
+            echo "## Release record"
+            echo ""
+            echo "- Source commit: \`${GITHUB_SHA}\`"
+            echo "- Zig: ${zig_version}"
+            echo "- Gates: ${RUN_URL}"
+            echo "  - Build: native, zkVM-profile, C API (Linux and macOS), fuzz, downstream consumer, and cross-compile jobs"
+            echo "  - Execution spec tests: stateless corpus and mutations, execution fixtures, consensus SSZ"
+            echo "  - Repository: \`zig build ci\`, \`zig build c-api\`, \`zig build ssz-bench -- --help\`, and the \`pkg/rlp\`, \`pkg/mpt\`, and \`pkg/ssz\` harnesses"
+            echo "  - Package consumer: \`examples/\` and a core-less consumer built from the fetched archive"
+          } > "${notes}"
+
+          if gh release view "${TAG}" -R "${GITHUB_REPOSITORY}" --json isDraft > "${RUNNER_TEMP}/release.json" 2>/dev/null; then
+            jq -e '.isDraft == true' "${RUNNER_TEMP}/release.json" > /dev/null || {
+              echo "${TAG} is already published" >&2
+              exit 1
+            }
+            gh release edit "${TAG}" -R "${GITHUB_REPOSITORY}" --title "${TAG}" --notes-file "${notes}"
+          else
+            gh release create "${TAG}" -R "${GITHUB_REPOSITORY}" \
+              --verify-tag \
+              --draft \
+              --title "${TAG}" \
+              --notes-file "${notes}"
+          fi
+          echo "Drafted ${TAG} at \`${GITHUB_SHA}\`. Review it, then dispatch mode \`publish\`." >> "${GITHUB_STEP_SUMMARY}"
+
+  publish:
+    name: Publish v${{ inputs.version }}
+    if: inputs.mode == 'publish'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment:
+      name: release
+      deployment: false
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Publish the draft as Latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          number='(0|[1-9][0-9]*)'
+          [[ "${VERSION}" =~ ^${number}\.${number}\.${number}$ ]] || {
+            echo "version ${VERSION} is not X.Y.Z" >&2
+            exit 1
+          }
+          release="${RUNNER_TEMP}/release.json"
+          gh release view "${TAG}" -R "${GITHUB_REPOSITORY}" --json isDraft > "${release}" || {
+            echo "${TAG} has no draft; dispatch mode stage first" >&2
+            exit 1
+          }
+          jq -e '.isDraft == true' "${release}" > /dev/null || {
+            echo "${TAG} is already published" >&2
+            exit 1
+          }
+          git fetch --depth=1 origin "refs/tags/${TAG}:refs/tags/${TAG}"
+          git show "${TAG}:build.zig.zon" | grep -qxF "    .version = \"${VERSION}\"," || {
+            echo "${TAG} does not carry .version ${VERSION}" >&2
+            exit 1
+          }
+          gh release edit "${TAG}" -R "${GITHUB_REPOSITORY}" \
+            --draft=false \
+            --prerelease=false \
+            --latest
+          echo "Published ${TAG}." >> "${GITHUB_STEP_SUMMARY}"

@@ -26,6 +26,12 @@ Releases follow [the release policy](https://github.com/0xjojoex/evm.zig/blob/ma
   module-only consumer fetches no C sources.
 - Removed the subtree split script and its workflow. The published
   `rlp-v0.1.0` and `ssz-v0.1.0` tags and their release branches stay reachable.
+- Package releases (`vX.Y.Z`) go through the `Package release` workflow, which
+  reruns the build and execution-spec workflows, the C API on Linux and macOS,
+  and a consumer that fetches the archived commit before it tags `main`'s head.
+  Guest releases accept only `guest-<track>@vX.Y.Z[-rc.N]` tags whose version
+  matches the fixture release the guest passed, publish through the workflow,
+  and are never marked Latest.
 - Retained unpublished `0.0.0` package harnesses for focused tests, fuzzers,
   benchmarks, and dependency-boundary checks. Root consumers and releases use
   only the root package identity and version.
