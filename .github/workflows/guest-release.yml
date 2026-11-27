@@ -16,11 +16,15 @@ on:
           - zisk
           - sp1
           - openvm
-      dry_run:
-        description: Qualify the backend without keygen, signing, or draft mutation
+      mode:
+        description: qualify checks the backend without keygen, signing, or draft mutation; stage signs it into the draft; publish publishes the draft once all three slots are signed
         required: true
-        default: false
-        type: boolean
+        default: stage
+        type: choice
+        options:
+          - stage
+          - qualify
+          - publish
 
 permissions:
   contents: read
@@ -35,8 +39,39 @@ env:
   ERE_OPENVM_VERSION: v2.1.0-preview
 
 jobs:
+  tag:
+    name: Check ${{ inputs.tag }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      fixture_release: ${{ steps.tag.outputs.fixture_release }}
+      prerelease: ${{ steps.tag.outputs.prerelease }}
+
+    steps:
+      # Only guest tags: this workflow must never create a package tag.
+      - name: Check guest tag grammar
+        id: tag
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          number='(0|[1-9][0-9]*)'
+          pattern="^guest-([a-z0-9]+(-[a-z0-9]+)*)@v(${number}\.${number}\.${number})(-rc\.${number})?$"
+          [[ "${TAG}" =~ ${pattern} ]] || {
+            echo "${TAG} is not guest-<track>@vX.Y.Z[-rc.N]" >&2
+            exit 1
+          }
+          echo "fixture_release=tests-${BASH_REMATCH[1]}@v${BASH_REMATCH[3]}" >> "${GITHUB_OUTPUT}"
+          if [[ -n "${BASH_REMATCH[7]}" ]]; then
+            echo "prerelease=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "prerelease=false" >> "${GITHUB_OUTPUT}"
+          fi
+
   qualify:
     name: Qualify ${{ inputs.backend }} for ${{ inputs.tag }}
+    needs: tag
+    if: inputs.mode != 'publish'
     uses: ./.github/workflows/guest-benchmark.yml
     with:
       release_gate: true
@@ -44,22 +79,15 @@ jobs:
     permissions:
       contents: read
 
-  assemble:
-    name: Sign ${{ inputs.backend }} for ${{ inputs.tag }}
-    needs: qualify
-    if: ${{ !inputs.dry_run }}
+  evidence:
+    name: Match ${{ inputs.backend }} evidence to ${{ inputs.tag }}
+    needs: [tag, qualify]
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    environment:
-      name: release
-      deployment: false
-    permissions:
-      contents: read
+    timeout-minutes: 15
+    outputs:
+      artifact_name: ${{ steps.artifact.outputs.name }}
 
     steps:
-      - name: Checkout qualified source
-        uses: actions/checkout@v7
-
       - name: Resolve qualified artifact
         id: artifact
         env:
@@ -77,10 +105,44 @@ jobs:
           test -n "${artifact}"
           echo "name=${artifact}" >> "${GITHUB_OUTPUT}"
 
-      - name: Download qualified guest
+      - name: Download qualified evidence
         uses: actions/download-artifact@v7
         with:
           name: ${{ steps.artifact.outputs.name }}
+          path: ${{ runner.temp }}/qualified
+
+      # `@vX.Y.Z` mirrors the fixture release the guest passed.
+      - name: Check fixture release
+        env:
+          FIXTURE_RELEASE: ${{ needs.tag.outputs.fixture_release }}
+        run: |
+          set -euo pipefail
+          tested="$(jq -er .corpus.fixture_release "${RUNNER_TEMP}/qualified/guest-evidence/evidence.json")"
+          test "${tested}" = "${FIXTURE_RELEASE}" || {
+            echo "the guest passed ${tested}; this tag names ${FIXTURE_RELEASE}" >&2
+            exit 1
+          }
+
+  assemble:
+    name: Sign ${{ inputs.backend }} for ${{ inputs.tag }}
+    needs: evidence
+    if: inputs.mode == 'stage'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    environment:
+      name: release
+      deployment: false
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout qualified source
+        uses: actions/checkout@v7
+
+      - name: Download qualified guest
+        uses: actions/download-artifact@v7
+        with:
+          name: ${{ needs.evidence.outputs.artifact_name }}
           path: ${{ runner.temp }}/qualified
 
       - name: Verify qualified guest
@@ -256,7 +318,7 @@ jobs:
   draft:
     name: Update ${{ inputs.backend }} in draft ${{ inputs.tag }}
     needs: assemble
-    if: ${{ !inputs.dry_run }}
+    if: inputs.mode == 'stage'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     concurrency:
@@ -371,7 +433,7 @@ jobs:
             printf '%s\n' \
               "Evmz multi-backend guest pre-release for integration testing." \
               "" \
-              "Backend runs qualify and sign independently. Review all three signed backend slots before publishing this draft manually." \
+              "Backend runs qualify and sign independently. Once all three backend slots are signed, dispatch Guest release with mode publish." \
               > "${notes}"
             gh release create "${TAG}" \
               -R "${GITHUB_REPOSITORY}" \
@@ -451,42 +513,78 @@ jobs:
           gh release upload "${TAG}" -R "${GITHUB_REPOSITORY}" "${ARTIFACTS}/${MANIFEST_NAME}"
           gh release upload "${TAG}" -R "${GITHUB_REPOSITORY}" "${ARTIFACTS}/${MANIFEST_NAME}.minisig"
 
-          gh release view "${TAG}" -R "${GITHUB_REPOSITORY}" --json assets,isDraft > "${release_json}"
-          notes_dir="${RUNNER_TEMP}/release-notes"
           notes="${RUNNER_TEMP}/draft-notes.md"
-          mkdir -p "${notes_dir}"
-          {
-            echo "Evmz multi-backend guest pre-release for integration testing."
-            echo ""
-            echo "- Spec: $(jq -er .corpus.network "${EVIDENCE}")"
-            echo "- Fixture release: $(jq -er .corpus.fixture_release "${EVIDENCE}")"
-            echo "- Corpus: $(jq -er .corpus.id "${EVIDENCE}")"
-            echo "- Stateless schema: $(jq -er .stateless_schema "${EVIDENCE}")"
-            echo ""
-            echo "| Backend | Status | Source commit | Version | ELF SHA-256 | VK SHA-256 | Qualification | ERE keygen image |"
-            echo "| --- | --- | --- | --- | --- | --- | --- | --- |"
-            for backend in zisk sp1 openvm; do
-              manifest="backend-${backend}.json"
-              signature="${manifest}.minisig"
-              if jq -e --arg name "${manifest}" '.assets[] | select(.name == $name)' "${release_json}" > /dev/null \
-                && jq -e --arg name "${signature}" '.assets[] | select(.name == $name)' "${release_json}" > /dev/null
-              then
-                backend_dir="${notes_dir}/${backend}"
-                mkdir -p "${backend_dir}"
-                gh release download "${TAG}" -R "${GITHUB_REPOSITORY}" --pattern "${manifest}" --dir "${backend_dir}"
-                gh release download "${TAG}" -R "${GITHUB_REPOSITORY}" --pattern "${signature}" --dir "${backend_dir}"
-                minisign -Vm "${backend_dir}/${manifest}" -p "${public_key}" -x "${backend_dir}/${signature}" > /dev/null
-                staged="${backend_dir}/${manifest}"
-                echo "| ${backend} | signed | $(jq -er .source_commit "${staged}") | $(jq -er .backend_version "${staged}") | $(jq -er .artifacts.elf.sha256 "${staged}") | $(jq -er .artifacts.vk.sha256 "${staged}") | $(jq -er .qualification_run "${staged}") | $(jq -er .keygen_image "${staged}") |"
-              else
-                echo "| ${backend} | not staged |  |  |  |  |  |  |"
-              fi
-            done
-            echo ""
-            echo "Review the signed backend slots, then publish this draft manually."
-          } > "${notes}"
+          .github/scripts/guest-release-notes.sh "${TAG}" "${public_key}" "${notes}" draft
           gh release edit "${TAG}" \
             -R "${GITHUB_REPOSITORY}" \
             --title "${TAG}" \
             --notes-file "${notes}"
           echo "Updated signed ${BACKEND} slot in draft release ${TAG}." >> "${GITHUB_STEP_SUMMARY}"
+
+  publish:
+    name: Publish ${{ inputs.tag }}
+    needs: tag
+    if: inputs.mode == 'publish'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    concurrency:
+      group: guest-release-draft-${{ inputs.tag }}
+      cancel-in-progress: false
+    environment:
+      name: release
+      deployment: false
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout release tooling
+        uses: actions/checkout@v7
+
+      - name: Install Minisign
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends minisign
+
+      # An `-rc.N` publishes as a pre-release and a final tag as a full release.
+      # Neither is ever Latest: that badge belongs to the package release.
+      - name: Verify all slots and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          FIXTURE_RELEASE: ${{ needs.tag.outputs.fixture_release }}
+          PRERELEASE: ${{ needs.tag.outputs.prerelease }}
+          MINISIGN_PUBLIC_KEY: ${{ secrets.MINISIGN_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          release_json="${RUNNER_TEMP}/release.json"
+          gh release view "${TAG}" -R "${GITHUB_REPOSITORY}" --json isDraft > "${release_json}" || {
+            echo "${TAG} has no draft; stage every backend first" >&2
+            exit 1
+          }
+          jq -e '.isDraft == true' "${release_json}" > /dev/null || {
+            echo "${TAG} is already published" >&2
+            exit 1
+          }
+          git ls-remote --exit-code --tags origin "refs/tags/${TAG}" > /dev/null || {
+            echo "${TAG} draft has no remote Git tag" >&2
+            exit 1
+          }
+
+          staged="${RUNNER_TEMP}/staged"
+          mkdir -p "${staged}"
+          printf '%s\n' "${MINISIGN_PUBLIC_KEY}" > "${RUNNER_TEMP}/minisign.pub"
+          gh release download "${TAG}" -R "${GITHUB_REPOSITORY}" --pattern minisign.pub --dir "${staged}"
+          cmp "${RUNNER_TEMP}/minisign.pub" "${staged}/minisign.pub"
+
+          notes="${RUNNER_TEMP}/notes.md"
+          .github/scripts/guest-release-notes.sh "${TAG}" "${staged}/minisign.pub" "${notes}" final
+          gh release download "${TAG}" -R "${GITHUB_REPOSITORY}" --pattern backend-zisk.json --dir "${staged}"
+          test "$(jq -er .compatibility.corpus.fixture_release "${staged}/backend-zisk.json")" = "${FIXTURE_RELEASE}"
+
+          gh release edit "${TAG}" -R "${GITHUB_REPOSITORY}" \
+            --title "${TAG}" \
+            --notes-file "${notes}" \
+            --draft=false \
+            --prerelease="${PRERELEASE}" \
+            --latest=false
+          echo "Published ${TAG} (pre-release: ${PRERELEASE})." >> "${GITHUB_STEP_SUMMARY}"

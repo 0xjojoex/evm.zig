@@ -1,9 +1,28 @@
 # Releasing evmz
 
+This repository has two release lines. They share the Git history and nothing
+else: each has its own tags, workflow, gates, version source, and cadence, and
+neither tag substitutes for the other.
+
+| | Package release | Guest release |
+| --- | --- | --- |
+| What it is | the evmz Zig package at the repository root | signed stateless-validator ELFs for ZisK, SP1, and OpenVM |
+| Tag | `vX.Y.Z` | `guest-<track>@vX.Y.Z[-rc.N]` |
+| Version source | root `build.zig.zon` `.version`, evmz's own semver | the fixture release `tests-<track>@vX.Y.Z` the guest passed |
+| Workflow | `Package release` (`release.yml`) | `Guest release` (`guest-release.yml`) |
+| Source commit | the head of `main` | any commit; each backend manifest records its own |
+| Attachments | none; the notes carry the fetch command and package hash | ELF, VK, evidence, report, and signed manifest per backend |
+| GitHub release | full release, marked Latest | `-rc.N`: pre-release; final: full release; never Latest |
+
+Each workflow rejects the other's tag grammar before doing any work, so a guest
+dispatch cannot create a package tag and the reverse. Only a package release
+is ever marked Latest.
+
+## The package
+
 One repository and one versioned Zig package. `pkg/rlp`, `pkg/mpt`, `pkg/ssz`,
 and `pkg/stdx` are directories inside that package, not packages of their own.
 `pkg/stdx` is internal and exports no module; the other three do.
-Guest ELFs are separately released artifacts, not additional Zig packages.
 
 Zig versions package roots, not modules: `.version`, `.name`, `.fingerprint`,
 and the `.paths` hash all belong to the fetched root, and a dependency is a
@@ -11,41 +30,51 @@ whole archive or git ref — the manifest has no way to address a subdirectory.
 Independent module versions are not expressible, so evmz does not pretend to
 have them.
 
-## Public surface
+### Public surface
 
 A package release freezes its exported modules, consumer-visible build options,
-and supported configurations together. Renaming or removing a build option is
-a compatibility break exactly like renaming a function.
+and supported configurations together. Renaming or removing a public build
+option is a compatibility break exactly like renaming a function.
 
 | Fetch | Options | Modules | Native dependencies fetched |
 | --- | --- | --- | --- |
 | root | *(none)* | `evmz`, `rlp`, `mpt`, `ssz` | blst, mcl, libsecp256k1, XKCP (on supported architectures) — lazy, on demand |
-| root | `-Dcore=false` | `rlp`, `mpt`, `ssz` | none |
-| root | `-Dprofile=zkvm` | `evmz` (guest) | none |
+| root | `core = false` | `rlp`, `mpt`, `ssz` | none |
+| root | `profile = .zkvm` | `evmz` (guest) | none |
 
-The public options are `target`, `optimize`, `core`, `profile`,
-`native-keccak`, `stateless-schema`, and `pic`. Each exported module is built
-with evmz's own `target` and `optimize`, so a consumer must forward both in
-`b.dependency("evmz", .{ ... })`; without `optimize`, evmz builds as Debug
-inside an optimized program. Zig ignores a dependency argument the package
-does not declare, so a misspelled option is silently dropped.
+Build options fall into three groups:
 
-`c-api-revisions` and `frame-pointers` are experimental, like the C header
-they serve. `frame-pointers` also applies to the exported Zig `evmz` module:
-by default `debug` and `safe` builds keep frame pointers. Every other option
-(`test-forks`, `guest-*`, `bench-*`, `eest-*`, `t8n-*`, …) belongs to
-repository steps and may change freely, as may the steps themselves (`test`,
-`ci`, `bench-*`, …).
+| Group | Options | Rules |
+| --- | --- | --- |
+| Public | `target`, `optimize`, `core`, `profile`, `native-keccak`, `stateless-schema`, `pic` | part of the compatibility surface |
+| Experimental | `c-api-revisions`, `frame-pointers` | may change in any release, like the C header they serve |
+| Undocumented | `test-forks`, every `guest-*`, `bench-*`, `eest-*`, and `t8n-*` option | repository development only |
+
+A consumer forwards `target` and `optimize` through
+`b.dependency("evmz", .{ .target = target, .optimize = optimize })`. The
+exported modules are built at evmz's own `optimize`, so a consumer that does
+not forward it gets a `debug` evmz inside its release build. Zig ignores a
+dependency argument the package does not declare, so a misspelt option has no
+effect and reports no error; kebab-case names need quoting, as in
+`.@"native-keccak" = .std`.
+
+`frame-pointers` applies to the exported Zig `evmz` module as well as the C
+library: by default `debug` and `safe` builds keep frame pointers and `fast`
+and `small` builds omit them.
+
+Steps (`test`, `ci`, `c-api`, `bench-*`, …) are not part of the surface: they
+are development entry points and may change freely.
 
 The dependency table describes configuration by a parent build. A repository
 checkout may configure native providers for its test and guest-development
 steps even when its selected public module uses the zkVM profile.
 
-The root manifest allowlist is the consumer distribution boundary. Repository
-tools and examples remain available in the Git tag but are excluded from the
-fetched package and its content hash. Commands backed by those files run from a
-source checkout before release; consumers receive the exported module graph and
-the sources, headers, licenses, and documentation needed to use it.
+The root manifest's `.paths` allowlist is the consumer distribution boundary.
+It ships the exported module graph and the sources, headers, licenses, and
+documentation needed to use it, plus `tools`, which `build.zig` references.
+`examples`, `bench`, `eest`, and `.github` remain in the Git tag but are
+excluded from the fetched package and its hash. The release workflow's
+consumer gate is what proves the allowlist is complete.
 
 The nested `pkg/*/build.zig.zon` files remain unpublished `0.0.0` development
 descriptors. They preserve focused tests, fuzzers, benchmarks, and package
@@ -55,9 +84,10 @@ resolves RLP through the sibling path; root consumers never execute it.
 `include/evmz/evmz.h` declares the C session ABI, built by `zig build c-api`.
 It is experimental and outside the compatibility surface until it is promoted:
 it may change in any release, and a binding must match `evmz_abi_version()`
-exactly.
+exactly. Package releases attach no prebuilt libraries; the header ships in the
+package and consumers build `libevmz` from source.
 
-## Stability tiers
+### Stability tiers
 
 Zig cannot hide a `pub` declaration from other packages, so every public
 declaration sits in one of three tiers, and only the first is frozen by a
@@ -86,10 +116,11 @@ release.
   `stateless.testing`. Internal declarations may change or disappear in any
   release.
 
-## Package versioning
+### Versioning
 
 The root `build.zig.zon` `.version` is authoritative and the tag is `vX.Y.Z`
 for exactly that string. It is evmz's own semver, not a mirror of Zig's.
+Package releases have no release candidates.
 
 While below `1.0.0`:
 
@@ -112,30 +143,100 @@ so the suffix would carry no signal. Adopt it if an artifact ever stamps its
 own version into output or attestation — a guest built from `main` claiming a
 released version is a conformance hazard.
 
-## Zig toolchain
+### Zig toolchain
 
 `.minimum_zig_version` pins a *released* Zig, never a dev build, so consumers
 can stay on a stable toolchain. Each evmz release line supports one Zig minor;
 adopting a new Zig minor is itself a minor bump, and README carries the
-compatibility table.
+compatibility table. The release workflow requires `.minimum_zig_version` to be
+in the minor that `mise.toml` and CI pin.
 
-## Tags
+### Changelog
 
-| Tag | Meaning |
-| --- | --- |
-| `vX.Y.Z` | evmz package release; versions every exported module |
-| `guest-<track>@vX.Y.Z[-rc.N]` | current devnet guest convention; `vX.Y.Z` mirrors the exact fixture release |
-| `guest-v0.1.0-rc.0` | frozen historical guest release, predating spec tracks |
+One root `CHANGELOG.md`, one section per version, with module subsections only
+where they have entries. Package-wide build, toolchain, and release changes go
+in a package-level subsection rather than being repeated under each module.
 
-The historical tags, their GitHub releases, and the `release/rlp` and
-`release/ssz` branches stay reachable for existing consumers. Never retarget,
-advance, or delete them, and never create new package-prefixed tags.
+The RLP and SSZ package changelogs are closed historical records of the subtree
+era. Leave their entries and links intact; new entries belong in the root.
 
-A guest release is a backend artifact set identified by its bytes, not a Zig
-package. It keeps its own gates and its own cadence; neither tag substitutes
-for the other.
+### Cutting a package release
+
+Open a pull request with the release commit:
+
+1. set the root `.version`;
+2. move every `[Unreleased]` entry into a `## [X.Y.Z] - YYYY-MM-DD` section,
+   leaving `[Unreleased]` empty above it;
+3. describe every break and its migration;
+4. update the README status line.
+
+Merge it, then dispatch `Package release` from `main` with the version:
+
+1. **`qualify`** runs every gate below on the head of `main` and stops. Use it
+   to find problems before anything is tagged.
+2. **`stage`** runs the same gates, then checks that GitHub's archive of that
+   commit hashes to the package hash the consumer gate built against. Only then
+   does it create `vX.Y.Z` at that commit and a draft release, and it checks
+   the tag archive again. The draft notes carry the fetch
+   command, the package hash, the changelog section, and the release record:
+   source commit, Zig version, and the run with each gate's result.
+3. Review the draft, then dispatch **`publish`**. It publishes the draft as the
+   Latest release.
+
+Releases are never cut from an unmerged branch or from any commit but the head
+of `main`; the workflow refuses both, including when `main` moved while the
+gates or the approval were running. A tag that already exists and points
+elsewhere is a hard failure — never move it. Rerunning `stage` for the same
+commit is safe: it reuses the tag and rewrites the draft. The workflow refuses
+to modify a published release.
+
+`stage` and `publish` run in the `release` environment.
+
+### Package release gates
+
+`Package release` runs all of these on the exact commit it tags:
+
+- `Build` and `Execution spec tests`, the same workflows that run on every
+  push to `main`. `Build` includes the C API tests on Linux and macOS, where
+  the installed archives are also linked with Apple's toolchain, and the
+  downstream consumer job, which builds `examples/` through path
+  dependencies;
+- `zig build ci`, which includes `c-api-test`, and `zig build c-api`;
+- `zig build ssz-bench -- --help`, a core-less consumer inside the checkout;
+- the `pkg/rlp`, `pkg/mpt`, and `pkg/ssz` harness tests;
+- the package consumer gate, `.github/scripts/package-consumer.sh`: it
+  archives the commit with `git archive`, fetches it with `zig fetch` into a
+  fresh cache, and builds `examples/` and `.github/package-consumer/coreless`
+  against it. The core-less consumer must fetch no native provider. A path
+  dependency, as the checkout's `examples/` and `pkg/ssz/bench` use, bypasses
+  `.paths`, so only this gate checks the allowlist.
+
+To run them before dispatching:
+
+~~~sh
+.github/scripts/package-release-check.sh X.Y.Z /tmp/changelog.md
+zig build ci -j2 --summary all
+zig build c-api ssz-bench --summary all -- --help
+(cd pkg/rlp && zig build test)
+(cd pkg/mpt && zig build test)
+(cd pkg/ssz && zig build test)
+.github/scripts/package-consumer.sh HEAD /tmp/evmz-consumer
+~~~
+
+Additionally, when the corresponding code changed:
+
+- RLP: `zig build fuzz-rlp`;
+- MPT: `zig build fuzz-mpt` and the pinned TrieTests;
+- SSZ: pinned consensus SSZ conformance beyond the lane `Execution spec
+  tests` runs;
+- execution or fork behavior: the applicable full-fork EEST lanes beyond the
+  ones `Execution spec tests` runs;
+- guest code or guest ABI: a guest release, which has its own gates.
 
 ## Guest releases
+
+A guest release is a backend artifact set identified by its bytes, not a Zig
+package.
 
 A guest build can compile a router for one or more known stateless schemas. A
 released guest pins its accepted schema set explicitly; the current production
@@ -151,43 +252,28 @@ Three identities serve different purposes:
 - each backend's **verification key** identifies the corresponding proving
   program and must be generated from those verified bytes.
 
-### Current devnet naming convention
-
-Devnet tags make the tested specification visible to operators:
+### Guest tags
 
 ~~~
-guest-<track>@vX.Y.Z-rc.0
+guest-<track>@vX.Y.Z[-rc.N]
       └ track ┘ └ fixture release ┘
 ~~~
 
-The version is not evmz software SemVer. It mirrors the complete authoritative
-fixture release: `@vX.Y.Z` means `tests-<track>@vX.Y.Z`. An `-rc.N` suffix
-records artifact qualification without changing that compatibility coordinate.
-The separately numbered `tests-zkevm` wire/corpus release remains explicit in
-each backend's evidence and the release notes.
+The version is not evmz software semver. It mirrors the complete authoritative
+fixture release: `guest-<track>@vX.Y.Z` means the guest passed
+`tests-<track>@vX.Y.Z`. The workflow derives that fixture release from the tag
+and requires each backend's evidence to record exactly it, so a tag cannot
+name fixtures the guest did not pass. An `-rc.N` suffix records artifact
+qualification without changing that compatibility coordinate. The fixture
+publisher owns all three version components; evmz does not use minor or patch
+to number its own iterations. RCs may advance while qualifying one fixture
+line, but each tag is immutable and there is only one unsuffixed final tag for
+that line.
 
-Each release qualification record contains both the network and exact fixture
-release compiled into the tested guest. The naming policy pairs a devnet tag
-with that evidence as follows:
-
-~~~
-network == "<track>-<major>"
-fixture_release == "tests-<track>@vX.Y.Z"
-~~~
-
-Thus `@v8.1.0` names neither devnet-7 nor another devnet-8 fixture line such as
-`v8.2.0`. The release pipeline does not derive this mapping from the tag: it
-runs the guest benchmark as its qualification job, promotes that job's tested
-artifacts, and keeps each evidence file as a reviewable compatibility record.
-
-A devnet track offers **no compatibility guarantee at any bump**. Upstream
-publishes every `tests-*` release as a pre-release for the same reason: the
-spec itself is unstable. Guest releases on a devnet track are published as
-GitHub pre-releases, and the evidence record — not the version — is the
-authoritative statement of what a given ELF proves. The fixture publisher owns
-all three version components; evmz does not use minor or patch to number its own
-iterations. RCs may advance while qualifying one fixture line, but each tag is
-immutable and there is only one unsuffixed final tag for that line.
+A guest track offers **no compatibility guarantee at any bump**: upstream
+publishes every `tests-*` release as a pre-release because the specification
+itself is unstable. The evidence record — not the version — is the
+authoritative statement of what a given ELF proves.
 
 This convention does not define future stable guest versioning. Adopt an
 evmz-owned artifact version only when a stable compatibility promise requires
@@ -196,20 +282,26 @@ existing tag syntax.
 
 ### Cutting a guest release
 
-`Guest release` maintains a mutable draft. Dispatch the intended tag once for
-each selected backend. ZisK, SP1, and OpenVM qualification, key generation, and
-signing may run in parallel. The workflow serializes only the final draft
-update, so concurrent runs cannot mutate the release at the same time. The
-first update uses the requested remote Git tag, creating it at its qualified
-source commit if absent, then creates the draft from that verified tag. The tag
-is a fixed release anchor; later backend runs record their own source commits.
+`Guest release` maintains a mutable draft. Dispatch the intended tag once per
+backend with mode `stage`. ZisK, SP1, and OpenVM qualification, key
+generation, and signing may run in parallel. Mode `qualify` runs the same
+qualification and fixture check without key generation, signing, or touching
+the draft.
 
-Each run calls `Guest benchmark` for its selected backend, verifies the strict
-evidence and tested ELF hash, generates the VK, and signs the ELF, VK, and
-`backend-<backend>.json`. The manifest records the qualification run, source
-commit, exact digest-pinned keygen image, compatibility identity, and SHA-256 of
-the ELF, VK, evidence, and report. Its `.minisig` file is the completed-slot
-marker and covers the evidence and report through their recorded hashes.
+Each run first checks the tag grammar, then calls `Guest benchmark` for its
+backend and checks that the evidence's fixture release matches the tag. A
+`stage` run then verifies the strict evidence and tested ELF hash, generates
+the VK, and signs the ELF, VK, and `backend-<backend>.json`. The manifest
+records the qualification run, source commit, exact digest-pinned keygen image,
+compatibility identity, and SHA-256 of the ELF, VK, evidence, and report. Its
+`.minisig` file is the completed-slot marker and covers the evidence and report
+through their recorded hashes.
+
+The workflow serializes only the final draft update, so concurrent runs cannot
+mutate the release at the same time. The first update uses the requested
+remote Git tag, creating it at its qualified source commit if absent, then
+creates the draft from that verified tag. The tag is a fixed release anchor;
+later backend runs record their own source commits.
 
 Rerunning a backend removes that slot's manifest signature first, replaces its
 draft assets, and uploads the new signed manifest last. A failed replacement
@@ -218,11 +310,14 @@ The upload checks every other completed slot's signature and requires the same
 schema and corpus identity. It also rebuilds the draft notes with the current
 status and provenance of all three slots.
 
-After all three signed manifests are present, review the draft assets and notes
-in GitHub and publish the prerelease manually. Publication is the immutability
-boundary. The workflow refuses to modify a release after publication;
-repository-level immutable releases should remain enabled for server-side
-enforcement.
+Once all three slots are signed, review the draft, then dispatch the tag with
+mode `publish` (the backend input is ignored). It verifies all three signed
+manifests against the release key and their shared identity, rewrites the
+notes without the draft instructions, and publishes: an `-rc.N` tag as a
+pre-release, a final tag as a full release, and either one with Latest left on
+the package release. Publication is the immutability boundary. The workflow
+refuses to modify a release after publication. Repository-level immutable
+releases add server-side enforcement; see [Repository settings](#repository-settings).
 
 Qualification commits may differ because backend integration and release
 tooling can advance independently. Each manifest and evidence record still has
@@ -232,49 +327,26 @@ weakening artifact provenance. One tag identifies the shared guest
 compatibility version, while every backend artifact remains separately
 addressable through `ere-guests`' `artifacts[]` entries.
 
-## Changelog
+## Historical tags
 
-One root `CHANGELOG.md`, one section per version, with module subsections only
-where they have entries. Package-wide build, toolchain, and release changes go
-in a package-level subsection rather than being repeated under each module.
+| Tag | Meaning |
+| --- | --- |
+| `rlp-v0.1.0`, `ssz-v0.1.0` | subtree-era package releases, with the `release/rlp` and `release/ssz` branches |
+| `guest-v0.1.0-rc.0` | first guest release, predating guest tracks |
+| `guest-glamsterdam-devnet@v8.1.1-1`, `glamsterdam-devnet@8.1.1-1` | rebuilt guest outside today's grammar |
 
-The RLP and SSZ package changelogs are closed historical records of the subtree
-era. Leave their entries and links intact; new entries belong in the root.
+These tags, their GitHub releases, and the release branches stay reachable for
+existing consumers. Never retarget, advance, or delete them, and never create
+new package-prefixed tags. The `guest-glamsterdam-devnet@v8.1.x` releases
+carried `tests-zkevm@v0.8.x` corpora, before the workflow checked the fixture
+release against the tag; their evidence records are authoritative.
 
-## Cutting a package release
+## Repository settings
 
-From a pull request on the exact commit to publish:
+These settings back the workflows and are changed only by the owner:
 
-1. set the root `.version`;
-2. move the unreleased changelog entries into a dated section;
-3. describe every break and its migration;
-4. run the gates below;
-5. merge, then tag the merged commit `vX.Y.Z`.
-
-Releases are never cut from an unmerged branch. A tag that already exists and
-points elsewhere is a hard failure — never move it.
-
-## Package release gates
-
-~~~sh
-zig build ci -j2 --summary all    # broad repository gate
-zig build ssz-bench -- --help     # core-less consumer compiles
-(cd pkg/rlp && zig build test)
-(cd pkg/mpt && zig build test)
-(cd pkg/ssz && zig build test)
-~~~
-
-`pkg/ssz/bench` depends on the repository root with `-Dcore=false`, so it is
-the checked-in proof that a module-only consumer builds without fetching any
-native dependency.
-
-Additionally, when the corresponding code changed:
-
-- RLP: `zig build fuzz-rlp`;
-- MPT: `zig build fuzz-mpt` and the pinned TrieTests;
-- SSZ: pinned consensus SSZ conformance;
-- execution or fork behavior: the applicable full-fork EEST lanes;
-- guest code or guest ABI: the guest release gates, which are separate.
-
-Native unit tests alone do not carry a release. Record the source commit and
-each gate's result in the release notes.
+- required reviewers on the `release` environment, so `stage` and `publish`
+  wait for approval;
+- a tag ruleset that blocks updating and deleting `v*` and `guest-*` tags;
+- immutable releases, deferred until the first package release: enable them
+  before `publish` for `v0.1.0`.

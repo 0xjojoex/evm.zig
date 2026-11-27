@@ -1,0 +1,8 @@
+.{
+    .name = .evmz_coreless_consumer,
+    .version = "0.0.0",
+    .fingerprint = 0x56ba34b6a5bc4735, // Changing this has security and trust implications.
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{},
+    .paths = .{ "build.zig", "build.zig.zon", "main.zig" },
+}

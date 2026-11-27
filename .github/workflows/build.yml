@@ -6,12 +6,16 @@ on:
     branches:
       - main
   workflow_dispatch:
+  # Package releases rerun this workflow on the commit they tag.
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: build-${{ github.ref }}
+  # A call runs in the caller's context, so a release run keys on its run ID
+  # instead of cancelling, or being cancelled by, a push run on main.
+  group: build-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 jobs:
