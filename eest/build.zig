@@ -1,4 +1,6 @@
 const std = @import("std");
+/// The evmz dependency's `build.zig`, which owns the package version.
+const evmz_build = @import("evmz");
 
 // `b.option` validates these and lists them in `zig build --help`. The values
 // are forwarded verbatim to the evmz dependency, which resolves the accelerated
@@ -32,6 +34,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    const test_step = b.step("test", "Run EEST runner tests");
     {
         const eest_tests = b.addTest(.{
             .root_module = eestModule(b, "src/test.zig", target, optimize, evmz_mod, tools.fixtures, tools.statetest, tools.blocktest),
@@ -47,7 +50,6 @@ pub fn build(b: *std.Build) void {
             .test_runner = .{ .path = evmz_dep.path("tools/test_runner.zig"), .mode = .simple },
         });
 
-        const test_step = b.step("test", "Run EEST runner tests");
         const run_eest_tests = b.addRunArtifact(eest_tests);
         run_eest_tests.addPassthruArgs();
         test_step.dependOn(&run_eest_tests.step);
@@ -82,7 +84,16 @@ pub fn build(b: *std.Build) void {
             .name = "evmz-eest",
             .root_module = eestModule(b, "src/main.zig", target, optimize, evmz_mod, tools.fixtures, tools.statetest, tools.blocktest),
         });
+        // Debug builds otherwise crash the self-hosted x86_64 backend, like the test root.
+        eest_exe.use_llvm = true;
         b.installArtifact(eest_exe);
+        const check_version = b.addRunArtifact(eest_exe);
+        check_version.addArg("--version");
+        check_version.expectStdOutEqual(b.fmt("evmz-eest {s} (zig {s})\n", .{
+            evmz_build.version,
+            @import("builtin").zig_version_string,
+        }));
+        test_step.dependOn(&check_version.step);
 
         addStep(b, eest_exe, "zkevm", "Run EEST zkEVM stateless SSZ fixtures", &.{"zkevm"});
         addStep(b, eest_exe, "zkevm-mutations", "Run typed stateless mutation rejection fixtures", &.{
@@ -258,7 +269,7 @@ fn eestModule(
     statetest_mod: *std.Build.Module,
     blocktest_mod: *std.Build.Module,
 ) *std.Build.Module {
-    return b.createModule(.{
+    const module = b.createModule(.{
         .root_source_file = b.path(root),
         .target = target,
         .optimize = optimize,
@@ -270,4 +281,8 @@ fn eestModule(
             .{ .name = "blocktest", .module = blocktest_mod },
         },
     });
+    const options = b.addOptions();
+    options.addOption([]const u8, "version", evmz_build.version);
+    module.addOptions("build_options", options);
+    return module;
 }

@@ -1,6 +1,10 @@
 const std = @import("std");
 const Translator = @import("translate_c").Translator;
 
+/// The package version, `build.zig.zon` `.version`. The CLI and the EEST runner
+/// report it, so a release commit changes only the manifest.
+pub const version: []const u8 = @import("build.zig.zon").version;
+
 const ZiskConfig = struct {
     version: []const u8,
     commit: []const u8,
@@ -333,8 +337,19 @@ pub fn build(b: *std.Build) void {
             .{ .name = "debug", .module = debug_cli_mod },
         },
     });
+    const cli_options = b.addOptions();
+    cli_options.addOption([]const u8, "version", version);
+    cli_mod.addOptions("build_options", cli_options);
     const cli = b.addExecutable(.{ .name = "evmz", .root_module = cli_mod });
     cli.use_llvm = true;
+    const check_cli_version = b.addRunArtifact(cli);
+    check_cli_version.addArg("--version");
+    check_cli_version.expectStdOutEqual(b.fmt("evmz {s} (zig {s})\n", .{
+        version,
+        @import("builtin").zig_version_string,
+    }));
+    b.step("version-check", "Check that evmz --version reports the package version")
+        .dependOn(&check_cli_version.step);
     const install_cli = b.addInstallArtifact(cli, .{});
     b.getInstallStep().dependOn(&install_cli.step);
     b.step("cli-build", "Build the evmz command-line tool").dependOn(&install_cli.step);
@@ -391,7 +406,7 @@ pub fn build(b: *std.Build) void {
     ci_step.dependOn(&run_statetest_tests.step);
     ci_step.dependOn(&run_fixtures_tests.step);
     ci_step.dependOn(&run_t8n_tests.step);
-    ci_step.dependOn(&cli.step);
+    ci_step.dependOn(&check_cli_version.step);
     ci_step.dependOn(blocktest_test_step);
     // ci always verifies the full fork matrix; -Dtest-forks cannot weaken it.
     ci_step.dependOn(tests.native_all);

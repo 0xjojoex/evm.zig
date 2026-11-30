@@ -42,6 +42,7 @@ jobs:
           test-packages
           guest-payload-test
           guest-payload-abi-check
+          version-check
           fmt-check
           tidy
           -j2

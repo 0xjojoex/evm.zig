@@ -85,7 +85,8 @@ fn print(io: std.Io, text: []const u8) !void {
 }
 
 fn version(io: std.Io) !void {
-    try print(io, "evmz 0.0.0 (zig " ++ @import("builtin").zig_version_string ++ ")\n");
+    try print(io, "evmz " ++ @import("build_options").version ++
+        " (zig " ++ @import("builtin").zig_version_string ++ ")\n");
 }
 
 fn fail(command: ?Command, err: anyerror) noreturn {

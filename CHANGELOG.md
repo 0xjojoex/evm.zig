@@ -20,6 +20,13 @@ Releases follow [the release policy](https://github.com/0xjojoex/evm.zig/blob/ma
   reverts. Types that do not declare it keep every native address warm.
   Experimental, like the rest of the native-contract hook.
 
+### Fixed
+
+- `evmz --version` and `evmz-eest --version` report the package version from
+  the root `build.zig.zon` instead of a hard-coded `0.0.0`. The new
+  `version-check` step, which `ci` runs, and the EEST runner's tests compare
+  both outputs with the manifest.
+
 ## [0.1.0] - 2026-11-30
 
 The first release of evmz as one Zig package. It exports `evmz`, an EVM
