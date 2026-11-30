@@ -27,7 +27,8 @@ one semantic definition:
 
 ## Status
 
-Pre-release (`0.0.0`, unaudited; APIs may change between commits).
+`0.1.0`, unaudited. Below `1.0.0` a minor release may break the stable tier;
+[`RELEASING.md`](RELEASING.md) defines the tiers and the versioning rules.
 
 - **Implemented:** Ethereum execution through Amsterdam (Glamsterdam
   prerelease), stateless block validation from execution witnesses, and RV64
@@ -46,8 +47,10 @@ Pre-release (`0.0.0`, unaudited; APIs may change between commits).
 Requires **Zig 0.17.x** (CI and `mise.toml` pin **0.17.1**).
 
 ```sh
-zig fetch --save git+https://github.com/0xjojoex/evm.zig
+zig fetch --save https://github.com/0xjojoex/evm.zig/archive/refs/tags/v0.1.0.tar.gz
 ```
+
+Use `git+https://github.com/0xjojoex/evm.zig` instead to track `main`.
 
 Import the modules you need in `build.zig`:
 
