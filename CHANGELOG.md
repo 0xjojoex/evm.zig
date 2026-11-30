@@ -12,6 +12,14 @@ Releases follow [the release policy](https://github.com/0xjojoex/evm.zig/blob/ma
 
 ## [Unreleased]
 
+### Added
+
+- A native-contract type may declare `pub fn warm(Address) bool`. An active
+  address for which it returns `false` uses the transaction access list like
+  any account: cold on first touch, warm afterwards, and journaled across
+  reverts. Types that do not declare it keep every native address warm.
+  Experimental, like the rest of the native-contract hook.
+
 ## [0.1.0] - 2026-11-30
 
 The first release of evmz as one Zig package. It exports `evmz`, an EVM

@@ -62,9 +62,15 @@ const StatefulNativeContract = union(enum) {
     reentrant_output: *ReentrantOutputRuntime,
 
     const target = evmz.addr(0x1234);
+    /// Active, but priced through the access list like an ordinary account.
+    const cold_target = evmz.addr(0x1235);
 
     pub fn active(address: evmz.Address) bool {
-        return evmz.Address.eql(address, target);
+        return evmz.Address.eql(address, target) or evmz.Address.eql(address, cold_target);
+    }
+
+    pub fn warm(address: evmz.Address) bool {
+        return !evmz.Address.eql(address, cold_target);
     }
 
     pub fn execute(self: *StatefulNativeContract, ctx: anytype, call: execution.NativeContractCall) !execution.NativeContractStep {
@@ -223,6 +229,162 @@ test "native contract preserves parent stack across arena growth" {
     try std.testing.expect(executor.frame_store.maxStackBase() >= 600);
     try std.testing.expect(executor.frame_store.maxStackWordCount() >= 600 + 1024);
     try std.testing.expect(executor.frame_store.maxRowCount() > 8);
+}
+
+const warm_native = StatefulNativeContract.target;
+const cold_native = StatefulNativeContract.cold_target;
+const probe = evmz.addr(0xc0de);
+const toucher = evmz.addr(0xc0df);
+const to_warm = evmz.addr(0xa1);
+const to_cold = evmz.addr(0xa2);
+
+fn push20(comptime address: evmz.Address) [21]u8 {
+    return .{evmz.Opcode.PUSH20.toByte()} ++ address.bytes;
+}
+
+/// Pushes the gas spent by `EXTCODESIZE(address)` and its surrounding ops.
+fn measureExtcodesize(comptime address: evmz.Address) [27]u8 {
+    return evmz.t.bytecode(.{.GAS}) ++ push20(address) ++
+        evmz.t.bytecode(.{ .EXTCODESIZE, .POP, .GAS, .SWAP1, .SUB });
+}
+
+/// Pushes the gas spent by a value-free `CALL(address)` and its surrounding ops.
+fn measureCall(comptime address: evmz.Address) [38]u8 {
+    return evmz.t.bytecode(.{ .GAS, .PUSH1, 0, .PUSH1, 0, .PUSH1, 0, .PUSH1, 0, .PUSH1, 0 }) ++
+        push20(address) ++ evmz.t.bytecode(.{ .GAS, .CALL, .POP, .GAS, .SWAP1, .SUB });
+}
+
+/// Stores each pushed measurement in its own word and returns them all.
+fn recordMeasurements(comptime measurements: []const []const u8) []const u8 {
+    comptime var code: []const u8 = &.{};
+    inline for (measurements, 0..) |step, index| {
+        code = code ++ step ++ evmz.t.bytecode(.{ .PUSH1, index * 32, .MSTORE });
+    }
+    return code ++ evmz.t.bytecode(.{ .PUSH1, measurements.len * 32, .PUSH1, 0, .RETURN });
+}
+
+fn measurement(output: []const u8, index: usize) u256 {
+    return std.mem.readInt(u256, output[index * 32 ..][0..32], .big);
+}
+
+fn delegate(executor: anytype, authority: evmz.Address, target: evmz.Address) !void {
+    const code = [_]u8{ 0xef, 0x01, 0x00 } ++ target.bytes;
+    try evmz.t.seedExecutorAccount(executor, authority, .{ .code = &code });
+}
+
+const extcodesize_cold_surcharge: u256 = @intCast(
+    Latest.spec.instruction.codeAccountAccessGas(.cold).? -
+        Latest.spec.instruction.codeAccountAccessGas(.warm).?,
+);
+
+test "native warm declaration selects always-warm or access-list pricing" {
+    const sender = evmz.addr(0xaaaa);
+    const code = comptime recordMeasurements(&.{
+        &measureExtcodesize(warm_native),
+        &measureExtcodesize(cold_native),
+        &measureExtcodesize(warm_native),
+        &measureExtcodesize(cold_native),
+    });
+    var runtime = StatefulRuntime{ .tx_kind = 0 };
+    var native: StatefulNativeContract = .{ .stateful = &runtime };
+
+    // An access-list entry is how a transaction pre-warms the cold native.
+    for ([_]bool{ false, true }) |prewarmed| {
+        var executor = Latest.Executor.init(std.testing.allocator, .{ .native_contract = &native });
+        defer executor.deinit();
+        try evmz.t.seedExecutorAccount(&executor, probe, .{ .code = code });
+
+        const scope: evmz.execution.ExecutionScopeInit = if (prewarmed)
+            .{ .initial_warm_set = .{ .accounts = &.{cold_native} } }
+        else
+            .{};
+        const result = try executor.executeStandalone(request(sender, probe, &.{}), scope);
+        try std.testing.expectEqual(Latest.Interpreter.Status.success, result.status());
+        const out = result.output_data;
+
+        // Always warm: the first touch costs what the second does.
+        try std.testing.expectEqual(measurement(out, 2), measurement(out, 0));
+        // Once warmed, both kinds cost the same.
+        try std.testing.expectEqual(measurement(out, 2), measurement(out, 3));
+        const surcharge: u256 = if (prewarmed) 0 else extcodesize_cold_surcharge;
+        try std.testing.expectEqual(measurement(out, 3) + surcharge, measurement(out, 1));
+    }
+}
+
+test "reverted scope makes a cold native cold again" {
+    const sender = evmz.addr(0xaaaa);
+    const code = comptime evmz.t.bytecode(.{ .PUSH1, 0, .PUSH1, 0, .PUSH1, 0, .PUSH1, 0, .PUSH1, 0 }) ++
+        push20(toucher) ++ evmz.t.bytecode(.{ .GAS, .CALL, .POP }) ++ recordMeasurements(&.{
+        &measureExtcodesize(cold_native),
+        &measureExtcodesize(cold_native),
+    });
+    var runtime = StatefulRuntime{ .tx_kind = 0 };
+    var native: StatefulNativeContract = .{ .stateful = &runtime };
+
+    inline for (.{ evmz.Opcode.STOP, evmz.Opcode.REVERT }) |ending| {
+        var executor = Latest.Executor.init(std.testing.allocator, .{ .native_contract = &native });
+        defer executor.deinit();
+        try evmz.t.seedExecutorAccount(&executor, probe, .{ .code = code });
+        const toucher_code = push20(cold_native) ++
+            evmz.t.bytecode(.{ .EXTCODESIZE, .POP, .PUSH1, 0, .PUSH1, 0 }) ++ [_]u8{ending.toByte()};
+        try evmz.t.seedExecutorAccount(&executor, toucher, .{ .code = &toucher_code });
+
+        const result = try executor.executeStandalone(request(sender, probe, &.{}), .{});
+        try std.testing.expectEqual(Latest.Interpreter.Status.success, result.status());
+        const surcharge: u256 = if (ending == .REVERT) extcodesize_cold_surcharge else 0;
+        try std.testing.expectEqual(
+            measurement(result.output_data, 1) + surcharge,
+            measurement(result.output_data, 0),
+        );
+    }
+}
+
+test "delegation to a cold native prices the target through the access list" {
+    const sender = evmz.addr(0xaaaa);
+    const code = comptime recordMeasurements(&.{
+        &measureCall(to_warm),
+        &measureCall(to_cold),
+        &measureCall(to_warm),
+        &measureCall(to_cold),
+    });
+    var runtime = StatefulRuntime{ .tx_kind = 0 };
+    var native: StatefulNativeContract = .{ .stateful = &runtime };
+    var executor = Latest.Executor.init(std.testing.allocator, .{ .native_contract = &native });
+    defer executor.deinit();
+    try evmz.t.seedExecutorAccount(&executor, probe, .{ .code = code });
+    try delegate(&executor, to_warm, warm_native);
+    try delegate(&executor, to_cold, cold_native);
+
+    const result = try executor.executeStandalone(request(sender, probe, &.{}), .{});
+    try std.testing.expectEqual(Latest.Interpreter.Status.success, result.status());
+    const out = result.output_data;
+    const surcharge: u256 = @intCast(
+        Latest.spec.call.delegatedAccountAccessGas(true) -
+            Latest.spec.call.delegatedAccountAccessGas(false),
+    );
+    try std.testing.expectEqual(measurement(out, 0) + surcharge, measurement(out, 1));
+    try std.testing.expectEqual(measurement(out, 2), measurement(out, 3));
+}
+
+test "top-level delegation to a cold native charges a cold target" {
+    const sender = evmz.addr(0xaaaa);
+    const access = Latest.spec.call.topLevelDelegatedAccountAccess;
+    const cold = access(.{ .target_is_native_contract = false, .already_warm = false }) orelse
+        return error.SkipZigTest;
+    const warm = access(.{ .target_is_native_contract = false, .already_warm = true }).?;
+    var runtime = StatefulRuntime{ .tx_kind = 0 };
+    var native: StatefulNativeContract = .{ .stateful = &runtime };
+
+    var gas_left: [2]i64 = undefined;
+    for ([_]evmz.Address{ warm_native, cold_native }, &gas_left) |target, *left| {
+        var executor = Latest.Executor.init(std.testing.allocator, .{ .native_contract = &native });
+        defer executor.deinit();
+        try delegate(&executor, to_warm, target);
+        const result = try executor.executeStandalone(request(sender, to_warm, &.{}), .{});
+        try std.testing.expectEqual(Latest.Interpreter.Status.success, result.status());
+        left.* = result.gas_left;
+    }
+    try std.testing.expectEqual(gas_left[0] - (cold.gas - warm.gas), gas_left[1]);
 }
 
 fn request(sender: evmz.Address, recipient: evmz.Address, input: []const u8) evmz.execution.ExecutionRequest {
