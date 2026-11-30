@@ -35,7 +35,10 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, name, "--version")) {
         var buffer: [128]u8 = undefined;
         var stdout = std.Io.File.stdout().writerStreaming(init.io, &buffer);
-        try stdout.interface.print("evmz-eest 0.0.0 (zig {s})\n", .{@import("builtin").zig_version_string});
+        try stdout.interface.print("evmz-eest {s} (zig {s})\n", .{
+            @import("build_options").version,
+            @import("builtin").zig_version_string,
+        });
         try stdout.interface.flush();
         return;
     }

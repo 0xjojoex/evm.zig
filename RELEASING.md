@@ -138,10 +138,11 @@ While below `1.0.0`:
 - every break is spelled out in the changelog with its migration.
 
 `.version` is bumped only in the release commit. There is no `-dev` suffix on
-`main`: nothing in the tree reads `.version`, and consumers pin a URL and hash,
-so the suffix would carry no signal. Adopt it if an artifact ever stamps its
-own version into output or attestation — a guest built from `main` claiming a
-released version is a conformance hazard.
+`main`: consumers pin a URL and hash, so the suffix would carry no signal. The
+only readers of `.version` are the `--version` lines of the repository's `evmz`
+and `evmz-eest` tools. Adopt the suffix if an artifact ever stamps its own
+version into an attestation or a result others rely on — a guest built from
+`main` claiming a released version is a conformance hazard.
 
 ### Zig toolchain
 
