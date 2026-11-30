@@ -165,7 +165,9 @@ fn runBlockEntry(
     const result = session.apply(false, source, &entry, null) catch |err| {
         if (err == error.OutOfMemory) return err;
         if (expected_exception) |expected| {
-            if (expectedAdapterErrorMatches(err, expected)) {
+            if (expectedAdapterErrorMatches(err, expected) or
+                try frameEnvelopeInBlockMatches(session.allocator, &entry, expected))
+            {
                 summary.passed += 1;
                 return;
             }
@@ -255,6 +257,33 @@ fn expectedExceptionMatches(result: block_stf.Result, expected: []const u8) bool
         .valid, .invalid_witness, .transaction_rejected => return false,
     };
     return tx_validation.exceptionNameMatches(name, expected);
+}
+
+/// A block rejected while decoding a frame transaction is judged by that
+/// envelope, as the state and transaction runners judge a frame envelope.
+fn frameEnvelopeInBlockMatches(
+    allocator: std.mem.Allocator,
+    entry: *const std.json.ObjectMap,
+    expected: []const u8,
+) !bool {
+    const value = entry.get("rlp") orelse return false;
+    const block_rlp = fixture_common.parseBytesFromValue(allocator, value) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        return false;
+    };
+    defer allocator.free(block_rlp);
+    var cursor = evmz.rlp.Cursor.init(block_rlp);
+    var block = cursor.nextList() catch return false;
+    _ = block.next() catch return false; // header
+    var transactions = block.nextList() catch return false;
+    while (!transactions.isDone()) {
+        const item = transactions.next() catch return false;
+        if (item.kind() != .bytes) continue;
+        const bytes = item.asBytes() catch return false;
+        if (bytes.len == 0 or bytes[0] != evmz.transaction.type_id.frame) continue;
+        if (try tx_validation.frameEnvelopeExceptionMatches(allocator, bytes, expected)) return true;
+    }
+    return false;
 }
 
 fn expectedAdapterErrorMatches(err: anyerror, expected: []const u8) bool {

@@ -67,7 +67,10 @@ pub fn frameDecodeExceptionName(bytes: []const u8) []const u8 {
     const format = "TransactionException.TYPE_6_INVALID_FRAME_FORMAT";
     var cursor = rlp.Cursor.init(bytes[1..]);
     var fields = cursor.nextList() catch return format;
-    _ = fields.next() catch return format; // chain_id
+    // A network wrapper, `[tx_payload, wrapper_version, blobs, ...]`, in
+    // place of the transaction payload.
+    const chain_id = fields.next() catch return format;
+    if (chain_id.kind() == .list) return "BlockException.RLP_STRUCTURES_ENCODING";
     const nonce = fields.next() catch return format;
     // EIP-8250 splits the nonce into `nonce_keys` and `nonce_seq`.
     if (nonce.kind() == .list) _ = fields.next() catch return format;
@@ -161,4 +164,17 @@ test "EEST serialized signature validation matches invalid VRS" {
         &bytes,
         "TransactionException.INVALID_SIGNATURE_VRS",
     ));
+}
+
+test "a frame network wrapper is an RLP structure error, not a frame format error" {
+    // 0x06 || rlp([[], 0x01]): a wrapper around an empty transaction payload.
+    try std.testing.expectEqualStrings(
+        "BlockException.RLP_STRUCTURES_ENCODING",
+        frameDecodeExceptionName(&.{ 0x06, 0xc2, 0xc0, 0x01 }),
+    );
+    // 0x06 || rlp([0x01, 0x80]): a truncated payload stays a format error.
+    try std.testing.expectEqualStrings(
+        "TransactionException.TYPE_6_INVALID_FRAME_FORMAT",
+        frameDecodeExceptionName(&.{ 0x06, 0xc2, 0x01, 0x80 }),
+    );
 }
