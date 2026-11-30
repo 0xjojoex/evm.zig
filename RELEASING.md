@@ -100,7 +100,11 @@ release.
 - **Experimental:** may change in any release, with a changelog entry.
   - The C header and its build options.
   - Fork specifications not yet on mainnet: `eth.latest` while it is ahead of
-    `eth.stable`, and every devnet fork.
+    `eth.stable`, and every devnet fork, including `eth.bogota`.
+  - EIP-8141 frame transactions: `transaction.frames`, `TxKind.frame` and the
+    frame fields of `Transaction`, `TransactionSpec.frame`, the frame parts of
+    transaction results and receipts, `instruction.frame`, and the
+    `type_6_*` validation errors.
   - The witness lane: the state-trie parts of `eth.trie`, `eth.commit`,
     `stateless.WitnessReader`, `Backend.fromWitness`, the claim plan's trie
     keys, and the commit-view contract (`state.checkCommitView`,

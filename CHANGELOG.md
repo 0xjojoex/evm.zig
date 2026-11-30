@@ -19,6 +19,90 @@ Releases follow [the release policy](https://github.com/0xjojoex/evm.zig/blob/ma
   any account: cold on first touch, warm afterwards, and journaled across
   reverts. Types that do not declare it keep every native address warm.
   Experimental, like the rest of the native-contract hook.
+- `eth.bogota` (`Revision.bogota`): Hegotá in development, Amsterdam plus one
+  spec patch per EIP that bogota-devnet-2 runs: EIP-8141 frame transactions
+  with EIP-8250 keyed nonces, EIP-4758, EIP-8253, and EIP-8151. Experimental,
+  like every devnet fork: its EIP set and rules follow the devnets and may
+  change in any release. It is not `latest`. The `dev` test preset includes
+  it.
+- EIP-8250 keyed nonces (`eth.eip8250`, `transaction.frames.KeyedNonces`): a
+  frame transaction carries `nonce_keys` and a `u64` `nonce_seq` in place of
+  its nonce. The keys' sequences live in `NONCE_MANAGER` storage; payment
+  approval consumes them as protocol bookkeeping, charging first-use state gas
+  from the approving frame's pool, and intrinsic gas prices the nonce calldata
+  and each key's slot access. `Transaction` gains `nonce_keys`.
+- EIP-4758 SENDALL in `eth.bogota`: SELFDESTRUCT moves the balance to a
+  different beneficiary and deletes nothing, including an account created in
+  the same transaction. Pricing is unchanged.
+- EIP-8151 in `eth.bogota` (`eth.eip8151`): after a successful recovery,
+  ecRecover charges a warm or cold access plus a code read for the recovered
+  account, warms it, records it for the block access list, and returns empty
+  output when its code is neither empty nor an EIP-7702 delegation.
+  `precompile.Spec.ecrecover_account_check` enables it; the executor applies
+  it, so the recovery itself stays a pure function of the input.
+  `precompile.Exact(spec).builtin` names the catalog contract of an entry.
+- EEST state and transaction fixtures for `Bogota` load: the fixture tools parse
+  `frames`, `signatures`, `maxFee`, and `nonceKeys`, and a frame envelope that
+  fails to decode maps to EEST's frame exception names.
+- The C header numbers Bogotá: `EVMZ_REVISION_BOGOTA`, `EVMZ_TX_FRAME`, and
+  the `EVMZ_REJECTION_TYPE_6_*` rejections. `evmz_transaction` has no frame
+  fields yet, so a frame transaction is `EVMZ_INVALID_ARGUMENT`.
+- Blockchain fixtures on `AmsterdamToBogotaAtTime15k` run, and
+  `fixtures.parseFork` maps `BogotaBPOIncrease` and `BogotaBPODecrease` to
+  Bogotá.
+- EIP-8253 in `eth.bogota`: on the fork block, before the block's system calls
+  and at block access index zero, each listed zero-nonce storage account gets
+  nonce one. `BlockSpec.bumps_zero_nonce_storage_accounts` enables it, and the
+  caller marks the fork block with `BeforeBlockContext.fork_activation`, which
+  carries the chain's account list. Blockchain fixtures pass
+  `config.zeroNonceStorageAccounts` on the first block past a transition
+  boundary.
+- EIP-8141 frame transactions (type `0x06`, `TxKind.frame`), experimental
+  with `eth.bogota`, for specs whose `TransactionSpec.active_kinds` contains
+  `.frame` and whose `TransactionSpec.frame` carries
+  `transaction.frames.Params`; specs extended from `bogota` inherit both. `transaction.frames` holds the frame and signature
+  shapes, the canonical signature hash (eliding empty-`msg` signature bytes to
+  their length), static validity, the `max_fee` budget and `max_cost`, GASPRICE,
+  SECP256K1 and P256 signature validation, and settlement. The raw decoder reads
+  type-`0x06` envelopes, and `Transaction` gains `frames`, `signatures`, and
+  `max_fee`.
+- The Ethereum transition runs frame transactions through its usual phases.
+  `prepare` returns a `Prepared` whose `frame.plan.max_cost` a rollup may widen
+  before `transactPrepared`; the completed result's `frame` carries the payer,
+  frame receipts, and the settled base fee, priority fee, and payer refund.
+  Frames run as roots of one session, with atomic batches, per-frame receipts
+  and log ranges, and the default code's VERIFY approval.
+- Block execution encodes frame transaction receipts in EIP-8141's shape,
+  `[cumulative_gas_used, payer, [[status, [gas_used, state_gas_used], logs]...]]`
+  with no transaction status or bloom, and counts a frame transaction's blob
+  hashes toward the block's blob gas. `TxReceiptView` gains `frame`, the payer
+  and frame receipts.
+- The EIP-8141 frame opcodes in `eth.bogota`'s instruction spec: APPROVE
+  (`0xaa`), TXPARAM (`0xb0`, with EIP-8250's keyed-nonce parameters),
+  FRAMEDATALOAD, FRAMEDATACOPY, FRAMEPARAM, SIGPARAM, and SIGDATACOPY
+  (`0xb1`–`0xb5`). `instruction.frame.install` adds them to any instruction
+  spec. They read the running frame transaction through
+  `TransactionEnvironment.frame_transaction` and halt exceptionally outside one.
+  APPROVE from contract code and from the default code share one approval path,
+  `Executor.frameApprove`, which hosts expose as the optional
+  `Host.VTable.frameApprove`.
+- Frame specs compile an executor-owned frame journal into every state
+  checkpoint: approval context, frame receipts' state gas, and per-slot
+  state-gas ownership roll back with the call, frame, or batch that produced
+  them. A frame's state-gas pool is its reservoir and never spills into regular
+  gas, so exhausting it is an ordinary out-of-gas at any depth.
+- `transaction.signed.Envelope` gains `frame`, a type-`0x06` envelope's RLP
+  body kept whole, so frame transactions round-trip through the signed codec.
+
+### Changed
+
+- `TransactionEnvironment.frame_index` names the executing EIP-8141 frame, and
+  `frame_transaction` points at the running frame transaction's
+  `transaction.frames.Context`.
+  `NativeContractLedger.init` takes whether state gas may spill into regular
+  gas, and `ValidationError` gains `type_6_tx_pre_fork` and the EEST-named
+  `type_6_invalid_frame_format`, `type_6_invalid_signature` and
+  `type_6_invalid_frame_execution` rejections.
 
 ### Fixed
 
@@ -171,76 +255,6 @@ Added
   block executes under the fork its timestamp selects, with that fork's blob
   schedule. `fixtures.Network` parses the name, and `fixtures.parseFork` keeps
   EEST's fork spelling.
-- `eth.bogota` (`Revision.bogota`): Hegotá in development, Amsterdam plus
-  EIP-8141 frame transactions with EIP-8250 keyed nonces, as bogota-devnet-2
-  runs them. Not `latest` until EIP-8141 is complete. The `dev` test preset
-  includes it.
-- EIP-8250 keyed nonces (`eth.eip8250`, `transaction.frames.KeyedNonces`): a
-  frame transaction carries `nonce_keys` and a `u64` `nonce_seq` in place of
-  its nonce. The keys' sequences live in `NONCE_MANAGER` storage; payment
-  approval consumes them as protocol bookkeeping, charging first-use state gas
-  from the approving frame's pool, and intrinsic gas prices the nonce calldata
-  and each key's slot access. `Transaction` gains `nonce_keys`.
-- EIP-4758 SENDALL in `eth.bogota`: SELFDESTRUCT moves the balance to a
-  different beneficiary and deletes nothing, including an account created in
-  the same transaction. Pricing is unchanged.
-- EIP-8151 in `eth.bogota` (`eth.eip8151`): after a successful recovery,
-  ecRecover charges a warm or cold access plus a code read for the recovered
-  account, warms it, records it for the block access list, and returns empty
-  output when its code is neither empty nor an EIP-7702 delegation.
-  `precompile.Spec.ecrecover_account_check` enables it; the executor applies
-  it, so the recovery itself stays a pure function of the input.
-  `precompile.Exact(spec).builtin` names the catalog contract of an entry.
-- EEST state and transaction fixtures for `Bogota` load: the fixture tools parse
-  `frames`, `signatures`, `maxFee`, and `nonceKeys`, and a frame envelope that
-  fails to decode maps to EEST's frame exception names.
-- The C header numbers Bogotá: `EVMZ_REVISION_BOGOTA`, `EVMZ_TX_FRAME`, and
-  the `EVMZ_REJECTION_TYPE_6_*` rejections. `evmz_transaction` has no frame
-  fields yet, so a frame transaction is `EVMZ_INVALID_ARGUMENT`.
-- Blockchain fixtures on `AmsterdamToBogotaAtTime15k` run, and
-  `fixtures.parseFork` maps `BogotaBPOIncrease` and `BogotaBPODecrease` to
-  Bogotá.
-- EIP-8253 in `eth.bogota`: on the fork block, before the block's system calls
-  and at block access index zero, each listed zero-nonce storage account gets
-  nonce one. `BlockSpec.bumps_zero_nonce_storage_accounts` enables it, and the
-  caller marks the fork block with `BeforeBlockContext.fork_activation`, which
-  carries the chain's account list. Blockchain fixtures pass
-  `config.zeroNonceStorageAccounts` on the first block past a transition
-  boundary.
-- EIP-8141 frame transactions (type `0x06`, `TxKind.frame`) for specs whose
-  `TransactionSpec.active_kinds` contains `.frame` and whose
-  `TransactionSpec.frame` carries `transaction.frames.Params`; specs extended
-  from `bogota` inherit both. `transaction.frames` holds the frame and signature
-  shapes, the canonical signature hash (eliding empty-`msg` signature bytes to
-  their length), static validity, the `max_fee` budget and `max_cost`, GASPRICE,
-  SECP256K1 and P256 signature validation, and settlement. The raw decoder reads
-  type-`0x06` envelopes, and `Transaction` gains `frames`, `signatures`, and
-  `max_fee`.
-- The Ethereum transition runs frame transactions through its usual phases.
-  `prepare` returns a `Prepared` whose `frame.plan.max_cost` a rollup may widen
-  before `transactPrepared`; the completed result's `frame` carries the payer,
-  frame receipts, and the settled base fee, priority fee, and payer refund.
-  Frames run as roots of one session, with atomic batches, per-frame receipts
-  and log ranges, and the default code's VERIFY approval.
-- Block execution encodes frame transaction receipts in EIP-8141's shape,
-  `[cumulative_gas_used, payer, [[status, [gas_used, state_gas_used], logs]...]]`
-  with no transaction status or bloom, and counts a frame transaction's blob
-  hashes toward the block's blob gas. `TxReceiptView` gains `frame`, the payer
-  and frame receipts.
-- The EIP-8141 frame opcodes in `eth.bogota`'s instruction spec: APPROVE
-  (`0xaa`), TXPARAM (`0xb0`, with EIP-8250's keyed-nonce parameters),
-  FRAMEDATALOAD, FRAMEDATACOPY, FRAMEPARAM, SIGPARAM, and SIGDATACOPY
-  (`0xb1`–`0xb5`). `instruction.frame.install` adds them to any instruction
-  spec. They read the running frame transaction through
-  `TransactionEnvironment.frame_transaction` and halt exceptionally outside one.
-  APPROVE from contract code and from the default code share one approval path,
-  `Executor.frameApprove`, which hosts expose as the optional
-  `Host.VTable.frameApprove`.
-- Frame specs compile an executor-owned frame journal into every state
-  checkpoint: approval context, frame receipts' state gas, and per-slot
-  state-gas ownership roll back with the call, frame, or batch that produced
-  them. A frame's state-gas pool is its reservoir and never spills into regular
-  gas, so exhausting it is an ordinary out-of-gas at any depth.
 
 Changed
 
@@ -293,13 +307,6 @@ Changed
   `Status.system_contract_empty` instead of `system_contract_failed`, which
   now means only a call that ran and failed. This matches EEST's
   `SYSTEM_CONTRACT_EMPTY` and `SYSTEM_CONTRACT_CALL_FAILED`.
-- `TransactionEnvironment.frame_index` names the executing EIP-8141 frame, and
-  `frame_transaction` points at the running frame transaction's
-  `transaction.frames.Context`.
-  `NativeContractLedger.init` takes whether state gas may spill into regular
-  gas, and `ValidationError` gains `type_6_tx_pre_fork` and the EEST-named
-  `type_6_invalid_frame_format`, `type_6_invalid_signature` and
-  `type_6_invalid_frame_execution` rejections.
 - libsecp256k1 is the only native secp256k1 provider and is always fetched
   for native builds. `-Dnative-secp256k1` is removed; the std recovery path
   survives only as a test oracle. Native builds already compile C for the
