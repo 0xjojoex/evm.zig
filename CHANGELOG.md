@@ -12,6 +12,25 @@ Releases follow [the release policy](https://github.com/0xjojoex/evm.zig/blob/ma
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-11-30
+
+The first release of evmz as one Zig package. It exports `evmz`, an EVM
+execution engine specialized per fork at compile time. It covers Frontier
+through Osaka (`eth.stable`, the `Evm` default) and the Amsterdam devnet fork
+(`eth.latest`), and validates blocks statelessly from execution witnesses. The
+package also exports `rlp`, `mpt`, and `ssz`, which `-Dcore=false` builds
+without native dependencies. It requires Zig 0.17.x.
+
+[`RELEASING.md`](https://github.com/0xjojoex/evm.zig/blob/main/RELEASING.md)
+says which declarations and build options are stable. Experimental and subject
+to change in any release: the C API (`zig build c-api`, ABI version 3, matched
+exactly through `evmz_abi_version()`), forks not yet on mainnet, the MPT
+witness lane, block access list validation, and native contracts and custom
+precompiles.
+
+The entries below record the changes since the `rlp-v0.1.0` and `ssz-v0.1.0`
+subtree releases and for consumers that pinned a commit of `main`.
+
 ### Package
 
 - Requires Zig 0.17.x. Mise and CI pin 0.17.1. Optimization modes use
