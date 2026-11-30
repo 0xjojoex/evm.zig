@@ -56,7 +56,11 @@ test "${hash}" = "$(sed -n 's/^ *\.hash = "\(evmz-[^"]*\)",$/\1/p' "${work}/core
 
 # A core-less consumer fetches the package and the build-time translate-c
 # helper with its `aro` C frontend, never a native provider (blst, mcl,
-# libsecp256k1, XKCP).
+# libsecp256k1, XKCP). Without `zig-pkg` there would be nothing to check.
+test -d "${work}/coreless/zig-pkg" || {
+  echo "core-less consumer has no zig-pkg directory to check" >&2
+  exit 1
+}
 unexpected="$(find "${work}/coreless/zig-pkg" -mindepth 1 -maxdepth 1 -printf '%f\n' |
   grep -Ev '^(evmz|translate_c|aro)-' || true)"
 if [[ -n "${unexpected}" ]]; then
