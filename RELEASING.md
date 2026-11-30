@@ -48,7 +48,7 @@ Build options fall into three groups:
 | --- | --- | --- |
 | Public | `target`, `optimize`, `core`, `profile`, `native-keccak`, `stateless-schema`, `pic` | part of the compatibility surface |
 | Experimental | `c-api-revisions`, `frame-pointers` | may change in any release, like the C header they serve |
-| Undocumented | `test-forks`, every `guest-*`, `bench-*`, `eest-*`, and `t8n-*` option | repository development only |
+| Undocumented | every other option, including `test-forks`, `test-filter`, `micro-filter`, `example-name`, `ziskemu`, `ziskemu-steps`, `ziskos-staticlib`, `sp1-staticlib`, and every `guest-*`, `bench-*`, `eest-*`, and `t8n-*` option | repository development only |
 
 A consumer forwards `target` and `optimize` through
 `b.dependency("evmz", .{ .target = target, .optimize = optimize })`. The
@@ -179,7 +179,8 @@ Merge it, then dispatch `Package release` from `main` with the version:
    does it create `vX.Y.Z` at that commit and a draft release, and it checks
    the tag archive again. The draft notes carry the fetch
    command, the package hash, the changelog section, and the release record:
-   source commit, Zig version, and the run with each gate's result.
+   source commit, Zig version, the gates run, and a link to the run that
+   passed them.
 3. Review the draft, then dispatch **`publish`**. It publishes the draft as the
    Latest release.
 
