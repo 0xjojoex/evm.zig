@@ -83,6 +83,8 @@ pub const TopFrameValueTransferInput = struct {
 };
 
 pub const TopLevelDelegatedAccountAccessInput = struct {
+    /// The target is a precompile or a native contract that is always warm;
+    /// a native declaring `warm` false is reported through `already_warm`.
     target_is_native_contract: bool,
     already_warm: bool,
 };

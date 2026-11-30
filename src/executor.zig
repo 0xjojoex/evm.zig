@@ -2196,7 +2196,8 @@ pub fn ExecutorType(
             const state_target: AddressWord = .fromAddress(target);
             const already_warm = self.state.isAccountWarm(state_target);
             const access = spec.call.topLevelDelegatedAccountAccess(.{
-                .target_is_native_contract = nativeTargetActive(target),
+                .target_is_native_contract = spec.precompile.active(target) or
+                    native_contract.alwaysWarm(spec.native_contract, target),
                 .already_warm = already_warm,
             }) orelse return null;
             if (access.status == .cold and !already_warm) {

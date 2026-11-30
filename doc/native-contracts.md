@@ -108,6 +108,21 @@ code under one spec, as tests do, make the native type a tagged union that
 dispatches `execute`. For embedding state that rolls back with the EVM, see
 [`examples/transaction_journal.zig`](../examples/transaction_journal.zig).
 
+Native addresses are warm for access accounting unless the type says otherwise.
+An optional `pub fn warm(Address) bool`, asked only for active addresses, opts an
+address into the transaction access list when it returns `false`. It is then
+priced like any account: cold on first touch by a CALL-family opcode,
+`EXTCODE*`, `BALANCE`, a `SELFDESTRUCT` beneficiary or an EIP-7702 delegation,
+warm after that, and cold again when the scope that warmed it reverts. An access
+list entry or the transaction's recipient warms it up front.
+
+```zig
+pub fn warm(candidate: evmz.Address) bool {
+    // Fixed system addresses stay warm; dynamically derived ones do not.
+    return !isDerived(candidate);
+}
+```
+
 ### The context
 
 `ctx` is the executor's `NativeContext`, valid for one entry only:
@@ -152,7 +167,8 @@ then becomes the deployer.
 
 ### Rules shared by both native kinds
 
-- Both are always warm for access accounting.
+- Both are warm for access accounting, except native addresses whose `warm`
+  returns `false`.
 - Dispatch follows the code address after resolution. An EIP-7702 account
   delegating to a native address runs bytecode.
 - One address cannot be both.

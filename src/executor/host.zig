@@ -1,6 +1,7 @@
 const std = @import("std");
 const evmz = @import("../evm.zig");
 const eip7702 = @import("./eip7702.zig");
+const native_contract = @import("../execution/native_contract.zig");
 
 const Address = evmz.Address;
 const AddressWord = evmz.AddressWord;
@@ -149,7 +150,7 @@ pub fn Callbacks(
 
         fn accessAccount(ptr: *anyopaque, address: AddressWord) !execution.AccessStatus {
             const self = fromHost(ptr);
-            if (nativeTargetActive(address)) return .warm;
+            if (alwaysWarm(address)) return .warm;
             if (self.state.isAccountWarm(address)) return .warm;
             try self.state.warmAccount(address);
             return .cold;
@@ -161,7 +162,7 @@ pub fn Callbacks(
                 try self.state.getCode(address),
             ) orelse return null;
             const state_target: AddressWord = .fromAddress(target);
-            if (nativeTargetActive(state_target)) return .warm;
+            if (alwaysWarm(state_target)) return .warm;
             if (self.state.isAccountWarm(state_target)) return .warm;
             try self.state.warmAccount(state_target);
             return .cold;
@@ -191,12 +192,13 @@ pub fn Callbacks(
             return !effect.previously_marked;
         }
 
-        inline fn nativeTargetActive(address: AddressWord) bool {
+        /// Precompiles, and natives that do not opt into the access list.
+        inline fn alwaysWarm(address: AddressWord) bool {
             if (spec.precompile.activeWord(address)) return true;
             // Native-contract sets keep the Address-domain `active` contract; the
             // default empty set must not force canonical unpacking here.
             if (spec.native_contract == execution.NoNativeContracts) return false;
-            return spec.native_contract.active(address.address());
+            return native_contract.alwaysWarm(spec.native_contract, address.address());
         }
 
         fn accountExists(ptr: *anyopaque, address: AddressWord) !bool {

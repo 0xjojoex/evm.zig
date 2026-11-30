@@ -8,7 +8,11 @@
 //! naming a native type `N`, which declares:
 //!
 //! - `pub fn active(Address) bool`, the compile-time address set;
-//! - `pub fn execute(self: *N, ctx: anytype, call: Call) !Step`, one entry.
+//! - `pub fn execute(self: *N, ctx: anytype, call: Call) !Step`, one entry;
+//! - optionally `pub fn warm(Address) bool`, asked only for active addresses.
+//!   Absent or true, the address is always warm for access accounting. False,
+//!   it joins the transaction access list like any account: cold on first
+//!   touch, then warm, and a reverted scope makes it cold again.
 //!
 //! The embedding supplies the `*N` instance, so `N`'s fields carry its state.
 //! It must outlive the executor binding or its next reset. `ctx` is the
@@ -32,6 +36,13 @@ pub const None = struct {
         return false;
     }
 };
+
+/// Whether `address` is an active native address of `N` that skips the access
+/// list: `N.warm`, or true when `N` does not declare it.
+pub inline fn alwaysWarm(comptime N: type, address: Address) bool {
+    if (!N.active(address)) return false;
+    return if (@hasDecl(N, "warm")) N.warm(address) else true;
+}
 
 /// Gas accounting for one activation. The executor owns it, settles children
 /// into it and normalizes it once when the activation ends.
