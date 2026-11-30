@@ -84,6 +84,8 @@ pub fn build(b: *std.Build) void {
             .name = "evmz-eest",
             .root_module = eestModule(b, "src/main.zig", target, optimize, evmz_mod, tools.fixtures, tools.statetest, tools.blocktest),
         });
+        // Debug builds otherwise crash the self-hosted x86_64 backend, like the test root.
+        eest_exe.use_llvm = true;
         b.installArtifact(eest_exe);
         const check_version = b.addRunArtifact(eest_exe);
         check_version.addArg("--version");
