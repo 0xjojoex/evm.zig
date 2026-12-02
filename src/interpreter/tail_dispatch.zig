@@ -889,7 +889,9 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
                             return halt(ctx, ip, sp, gas, .invalid_opcode);
                         if (!ctx.hasStack(sp, @max(n, m) + 1)) return halt(ctx, ip, sp, gas, .stack_underflow);
                         const top = sp - 1;
-                        std.mem.swap(u256, &((top - n)[0]), &((top - m)[0]));
+                        const tmp = (top - n)[0];
+                        (top - n)[0] = (top - m)[0];
+                        (top - m)[0] = tmp;
                         return tailNext(ip + 1, sp, gas, ctx, dispatch);
                     }
 
@@ -904,7 +906,10 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
 
                     if (!ctx.hasStack(sp, depth + 1)) return halt(ctx, ip, sp, gas, .stack_underflow);
                     const top = sp - 1;
-                    std.mem.swap(u256, &top[0], &((top - depth)[0]));
+                    const target = top - depth;
+                    const tmp = target[0];
+                    target[0] = top[0];
+                    top[0] = tmp;
                     return tailNext(ip + 1, sp, gas, ctx, dispatch);
                 }
             };
