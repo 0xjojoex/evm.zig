@@ -19,6 +19,14 @@ Releases follow [the release policy](https://github.com/0xjojoex/evm.zig/blob/ma
   any account: cold on first touch, warm afterwards, and journaled across
   reverts. Types that do not declare it keep every native address warm.
   Experimental, like the rest of the native-contract hook.
+- `eth.ExecutionHeader.encodeShapeAlloc`, `encodedShapeLen`, and `shapeHash`
+  encode and hash a header by its wire shape alone, for chains that share the
+  header layout but not Ethereum's header rules. `validateShape`, which they
+  run, only requires the set optional fields to be a contiguous prefix of the
+  canonical order; it applies no revision surface and no `extra_data` limit,
+  so the caller validates the header first. `validate`, `encodeAlloc`,
+  `encodedLen`, and `hash` are unchanged and still reject `extra_data` longer
+  than 32 bytes. Experimental.
 
 ### Fixed
 

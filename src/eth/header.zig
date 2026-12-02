@@ -24,7 +24,8 @@ pub const Error = std.mem.Allocator.Error || error{
 /// Full execution-header value in canonical RLP field order.
 ///
 /// Fields introduced by forks are optional in the value and are required to
-/// match `revision` exactly when encoding or hashing.
+/// match `revision` exactly when encoding or hashing. The shape methods take
+/// no revision and require only a contiguous prefix of them.
 pub const ExecutionHeader = struct {
     parent_hash: [32]u8,
     ommers_hash: [32]u8 = empty_ommers_hash,
@@ -91,6 +92,57 @@ pub const ExecutionHeader = struct {
 
     pub fn hash(self: ExecutionHeader, allocator: std.mem.Allocator, revision: Revision) Error![32]u8 {
         const encoded = try self.encodeAlloc(allocator, revision);
+        defer allocator.free(encoded);
+        return crypto.keccak256(encoded);
+    }
+
+    /// Checks only that the set optional fields form a contiguous prefix of
+    /// their canonical order, which is what makes the encoding unambiguous.
+    /// Applies no chain rule: no revision surface and no `extra_data` limit.
+    /// The caller validates the header against its own chain's rules first.
+    ///
+    /// Experimental, like the rest of the shape-only header API.
+    pub fn validateShape(self: ExecutionHeader) error{HeaderSurfaceMismatch}!void {
+        const present = [_]bool{
+            self.base_fee_per_gas != null,
+            self.withdrawals_root != null,
+            self.blob_gas_used != null,
+            self.excess_blob_gas != null,
+            self.parent_beacon_block_root != null,
+            self.requests_hash != null,
+            self.block_access_list_hash != null,
+            self.slot_number != null,
+        };
+        var ended = false;
+        for (present) |is_set| {
+            if (is_set and ended) return error.HeaderSurfaceMismatch;
+            ended = !is_set;
+        }
+    }
+
+    /// Canonical RLP of the base fields followed by every set optional field,
+    /// after `validateShape`. Byte-identical to `encodeAlloc` for any header
+    /// that `validate` accepts.
+    pub fn encodeShapeAlloc(self: ExecutionHeader, allocator: std.mem.Allocator) Error![]u8 {
+        try self.validateShape();
+        return rlp.encodeListAlloc(emitHeader, allocator, &self) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.BufferTooSmall,
+            error.EncodedLengthMismatch,
+            error.EncodedLengthOverflow,
+            error.ListLimitExceeded,
+            => unreachable,
+        };
+    }
+
+    pub fn encodedShapeLen(self: ExecutionHeader) Error!usize {
+        try self.validateShape();
+        return rlp.encodedListLen(emitHeader, &self) catch unreachable;
+    }
+
+    /// Keccak-256 of `encodeShapeAlloc`.
+    pub fn shapeHash(self: ExecutionHeader, allocator: std.mem.Allocator) Error![32]u8 {
+        const encoded = try self.encodeShapeAlloc(allocator);
         defer allocator.free(encoded);
         return crypto.keccak256(encoded);
     }
@@ -263,6 +315,92 @@ test "execution header selects the exact revision wire surface with one allocati
         try std.testing.expectEqual(case.field_count, field_count);
         try fields.expectDone();
     }
+}
+
+test "shape encoding carries oversized extra_data that the revision path rejects" {
+    var extra_data: [280]u8 = undefined;
+    for (&extra_data, 0..) |*byte, i| byte.* = @truncate(i *% 7 +% 3);
+    var header = testHeader(.prague);
+    header.extra_data = &extra_data;
+
+    try std.testing.expectError(error.ExtraDataTooLong, header.validate(.prague));
+    try std.testing.expectError(error.ExtraDataTooLong, header.encodeAlloc(std.testing.allocator, .prague));
+    try std.testing.expectError(error.ExtraDataTooLong, header.encodedLen(.prague));
+    try std.testing.expectError(error.ExtraDataTooLong, header.hash(std.testing.allocator, .prague));
+
+    const encoded = try header.encodeShapeAlloc(std.testing.allocator);
+    defer std.testing.allocator.free(encoded);
+    try std.testing.expectEqual(@as(usize, 886), encoded.len);
+    try std.testing.expectEqual(encoded.len, try header.encodedShapeLen());
+    // Computed with an independent RLP encoder and Keccak-256.
+    try expectHash(
+        try header.shapeHash(std.testing.allocator),
+        "36aa9b53ca85157e907eff8df2b442d9032a865f945cd634730ac554ab832c20",
+    );
+
+    // Decode every field back and compare against the input.
+    var root = rlp.Cursor.init(encoded);
+    var fields = try root.nextList();
+    try root.expectDone();
+    try std.testing.expectEqualSlices(u8, &header.parent_hash, try fields.nextBytesExact(32));
+    try std.testing.expectEqualSlices(u8, &header.ommers_hash, try fields.nextBytesExact(32));
+    try std.testing.expectEqualSlices(u8, &header.coinbase.bytes, try fields.nextBytesExact(20));
+    try std.testing.expectEqualSlices(u8, &header.state_root, try fields.nextBytesExact(32));
+    try std.testing.expectEqualSlices(u8, &header.transactions_root, try fields.nextBytesExact(32));
+    try std.testing.expectEqualSlices(u8, &header.receipts_root, try fields.nextBytesExact(32));
+    try std.testing.expectEqualSlices(u8, &header.logs_bloom, try fields.nextBytesExact(256));
+    try std.testing.expectEqual(header.difficulty, try fields.nextInt(u256));
+    try std.testing.expectEqual(header.number, try fields.nextInt(u64));
+    try std.testing.expectEqual(header.gas_limit, try fields.nextInt(u64));
+    try std.testing.expectEqual(header.gas_used, try fields.nextInt(u64));
+    try std.testing.expectEqual(header.timestamp, try fields.nextInt(u64));
+    try std.testing.expectEqualSlices(u8, &extra_data, try fields.nextBytes());
+    try std.testing.expectEqualSlices(u8, &header.prev_randao, try fields.nextBytesExact(32));
+    try std.testing.expectEqualSlices(u8, &header.nonce, try fields.nextBytesExact(8));
+    try std.testing.expectEqual(header.base_fee_per_gas.?, try fields.nextInt(u256));
+    try std.testing.expectEqualSlices(u8, &header.withdrawals_root.?, try fields.nextBytesExact(32));
+    try std.testing.expectEqual(header.blob_gas_used.?, try fields.nextInt(u64));
+    try std.testing.expectEqual(header.excess_blob_gas.?, try fields.nextInt(u64));
+    try std.testing.expectEqualSlices(u8, &header.parent_beacon_block_root.?, try fields.nextBytesExact(32));
+    try std.testing.expectEqualSlices(u8, &header.requests_hash.?, try fields.nextBytesExact(32));
+    try fields.expectDone();
+
+    // The 280-byte string needs a two-byte length prefix: 0xb9 0x01 0x18.
+    const needle = [_]u8{ 0xb9, 0x01, 0x18 } ++ extra_data[0..4].*;
+    try std.testing.expect(std.mem.indexOf(u8, encoded, &needle) != null);
+}
+
+test "shape encoding matches the revision path for every Ethereum surface" {
+    const revisions = [_]Revision{ .frontier, .london, .shanghai, .cancun, .prague, .amsterdam };
+    for (revisions) |revision| {
+        const header = testHeader(revision);
+        const by_revision = try header.encodeAlloc(std.testing.allocator, revision);
+        defer std.testing.allocator.free(by_revision);
+        const by_shape = try header.encodeShapeAlloc(std.testing.allocator);
+        defer std.testing.allocator.free(by_shape);
+        try std.testing.expectEqualSlices(u8, by_revision, by_shape);
+        try std.testing.expectEqualSlices(
+            u8,
+            &try header.hash(std.testing.allocator, revision),
+            &try header.shapeHash(std.testing.allocator),
+        );
+    }
+}
+
+test "shape encoding rejects a gap in the optional fields" {
+    var header = testHeader(.prague);
+    header.withdrawals_root = null;
+    try std.testing.expectError(error.HeaderSurfaceMismatch, header.validateShape());
+    try std.testing.expectError(error.HeaderSurfaceMismatch, header.encodeShapeAlloc(std.testing.allocator));
+    try std.testing.expectError(error.HeaderSurfaceMismatch, header.encodedShapeLen());
+
+    header = testHeader(.cancun);
+    header.excess_blob_gas = null;
+    try std.testing.expectError(error.HeaderSurfaceMismatch, header.validateShape());
+
+    header = testHeader(.frontier);
+    header.slot_number = 1;
+    try std.testing.expectError(error.HeaderSurfaceMismatch, header.validateShape());
 }
 
 fn testHeader(revision: Revision) ExecutionHeader {

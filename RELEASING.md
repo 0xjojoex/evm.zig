@@ -112,6 +112,8 @@ release.
     `NativeContractLedger`, `NativeContractStep` and `NoNativeContracts`;
     the Executor's `NativeContext`; and `precompile.Spec.custom`.
   - `transaction.signed`, the signed EIP-2718 envelope codec.
+  - The shape-only header encoding: `eth.ExecutionHeader.validateShape`,
+    `encodeShapeAlloc`, `encodedShapeLen`, and `shapeHash`.
 - **Internal:** everything else, including `state.sparse_hash_map` and
   `stateless.testing`. Internal declarations may change or disappear in any
   release.
