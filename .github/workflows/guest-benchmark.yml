@@ -181,6 +181,22 @@ jobs:
             echo "provider=${provider}"
           } >> "${GITHUB_OUTPUT}"
 
+      - name: Check accelerated jumpdest scanner
+        env:
+          PROVIDER: ${{ steps.zisk.outputs.provider }}
+          ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
+        run: |
+          zig build guest-zisk \
+            -Dguest-payload=jumpdest-test \
+            -Doptimize=fast \
+            "-Dziskos-staticlib=${PROVIDER}" \
+            --prefix "${RUNNER_TEMP}/jumpdest-test" \
+            --summary all
+          export EVMZ_JUMPDEST_TEST_ELF="${RUNNER_TEMP}/jumpdest-test/guest/zisk/evmz-guest-zisk.elf"
+          cargo test --locked --release \
+            --manifest-path guest/runtime/Cargo.toml \
+            --package evmz-zisk-host -- --include-ignored
+
       - name: Build and validate guest
         env:
           PROVIDER: ${{ steps.zisk.outputs.provider }}
