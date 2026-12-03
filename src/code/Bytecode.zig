@@ -14,6 +14,8 @@ const Bytecode = @This();
 const zisk = build_options.guest_backend == .zisk;
 const byte_alignment: std.mem.Alignment = if (zisk) .@"8" else .@"1";
 
+extern fn evmz_zisk_jumpdest_bitmap(code: [*]const u8, size: usize, bitmap: [*]u64) c_int;
+
 pub const zero_padding_len = 33;
 const empty_read_bytes: [zero_padding_len]u8 align(byte_alignment.toByteUnits()) = @splat(0);
 
@@ -58,14 +60,8 @@ pub fn init(allocator: std.mem.Allocator, bytes: []const u8) !Bytecode {
         // last partial word. The owned copy provides both alignment and padding;
         // arbitrary borrowed code still uses JumpDestMap.analyze's software scan.
         self.jumpdests.bits = try std.DynamicBitSetUnmanaged.initEmpty(allocator, bytes.len);
-        asm volatile (
-            \\csrs 0x81c, %[code]
-            \\add x0, %[bitmap], %[size]
-            :
-            : [code] "r" (read_bytes.ptr),
-              [bitmap] "r" (self.jumpdests.bits.masks),
-              [size] "r" (bytes.len),
-            : .{ .memory = true });
+        const status = evmz_zisk_jumpdest_bitmap(read_bytes.ptr, bytes.len, self.jumpdests.bits.masks);
+        std.debug.assert(status == 0);
         self.jumpdests.analyzed = true;
     } else {
         try self.jumpdests.analyze(allocator, self.bytes);
