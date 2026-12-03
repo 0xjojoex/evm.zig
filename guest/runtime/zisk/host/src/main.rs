@@ -95,6 +95,27 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires EVMZ_JUMPDEST_TEST_ELF built with -Dguest-payload=jumpdest-test"]
+    fn accelerated_jumpdest_matches_scalar_oracle() {
+        let path = env::var_os("EVMZ_JUMPDEST_TEST_ELF")
+            .expect("set EVMZ_JUMPDEST_TEST_ELF to the jumpdest-test guest ELF");
+        let elf = fs::read(path).expect("read jumpdest-test guest");
+        let rom = ZiskTranspiler::new(&elf).run().expect("transpile guest");
+        let result = execute(&rom, Vec::new()).expect("jumpdest-test guest must succeed");
+        let expected: Vec<u8> = [0x600d_u32, 9152, 0, 0, 0, 0, 0, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        assert!(
+            result.output.starts_with(&expected),
+            "incomplete or failed oracle run"
+        );
+        assert!(result.output[expected.len()..]
+            .iter()
+            .all(|byte| *byte == 0));
+    }
+
+    #[test]
     fn input_framing_has_length_and_word_padding() {
         assert_eq!(
             frame_input(&[1, 2, 3]),

@@ -113,6 +113,7 @@ pub fn build(b: *std.Build) void {
         native_keccak,
         stateless_schemas,
         null,
+        .native,
     );
     const zkvm_build_options = buildOptions(
         b,
@@ -120,16 +121,17 @@ pub fn build(b: *std.Build) void {
         .std,
         stateless_schemas,
         null,
+        .native,
     );
     const test_forks = b.option(
         TestForks,
         "test-forks",
         "Fork revisions compiled into unit tests (ci always builds all)",
     ) orelse .dev;
-    const native_test_options = buildOptions(b, .native, native_keccak, stateless_schemas, test_forks);
-    const native_test_options_all = buildOptions(b, .native, native_keccak, stateless_schemas, .all);
-    const zkvm_test_options = buildOptions(b, .zkvm, .std, stateless_schemas, test_forks);
-    const zkvm_test_options_all = buildOptions(b, .zkvm, .std, stateless_schemas, .all);
+    const native_test_options = buildOptions(b, .native, native_keccak, stateless_schemas, test_forks, .native);
+    const native_test_options_all = buildOptions(b, .native, native_keccak, stateless_schemas, .all, .native);
+    const zkvm_test_options = buildOptions(b, .zkvm, .std, stateless_schemas, test_forks, .native);
+    const zkvm_test_options_all = buildOptions(b, .zkvm, .std, stateless_schemas, .all, .native);
     const stateless_profile_none_mod = b.createModule(.{
         .root_source_file = b.path("guest/profile_none.zig"),
         .target = target,
@@ -583,7 +585,7 @@ pub fn build(b: *std.Build) void {
         guest_zisk_profile_tags,
         guest_heap_bytes,
         guest_zisk_ram_bytes,
-        zkvm_build_options,
+        stateless_schemas,
     );
     addGuest(
         b,
@@ -598,7 +600,7 @@ pub fn build(b: *std.Build) void {
         false,
         guest_heap_bytes,
         null,
-        zkvm_build_options,
+        stateless_schemas,
     );
     addGuest(
         b,
@@ -613,7 +615,7 @@ pub fn build(b: *std.Build) void {
         false,
         guest_heap_bytes,
         null,
-        zkvm_build_options,
+        stateless_schemas,
     );
 
     // examples
@@ -747,9 +749,11 @@ fn buildOptions(
     native_keccak: KeccakBackend,
     stateless_schemas: []const []const u8,
     test_forks: ?TestForks,
+    guest_backend: GuestBackend,
 ) *std.Build.Step.Options {
     const options = b.addOptions();
     options.addOption(Profile, "profile", profile);
+    options.addOption(GuestBackend, "guest_backend", guest_backend);
     options.addOption(KeccakBackend, "native_keccak", native_keccak);
     options.addOption([]const []const u8, "stateless_schemas", stateless_schemas);
     // Test-only: absent from production and guest options so the knob can
@@ -1260,12 +1264,14 @@ const GuestCompilePolicy = struct {
 const GuestPayload = enum {
     basic,
     @"exit-failure-probe",
+    @"jumpdest-test",
     @"stateless-ere",
 
     fn source(self: GuestPayload) []const u8 {
         return switch (self) {
             .basic => "guest/payload/basic.zig",
             .@"exit-failure-probe" => "guest/payload/exit_failure_probe.zig",
+            .@"jumpdest-test" => "guest/payload/jumpdest_test.zig",
             .@"stateless-ere" => "guest/payload/stateless_ere.zig",
         };
     }
@@ -1374,7 +1380,7 @@ fn addGuest(
     profile_tags: bool,
     heap_bytes: u64,
     ram_bytes: ?u64,
-    build_options: *std.Build.Step.Options,
+    stateless_schemas: []const []const u8,
 ) void {
     const config = backend.config();
     const payload_heap_bytes: ?u64 = switch (config.heap) {
@@ -1423,7 +1429,7 @@ fn addGuest(
     const evmz_mod = createEvmzModule(b, .{
         .target = target,
         .optimize = optimize,
-        .build_options = build_options,
+        .build_options = buildOptions(b, .zkvm, .std, stateless_schemas, null, backend),
         .stateless_profile = stateless_profile_mod,
         .packages = packages,
         .omit_frame_pointer = omit_frame_pointer,
