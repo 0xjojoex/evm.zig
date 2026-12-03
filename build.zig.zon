@@ -24,6 +24,12 @@
             .hash = "N-V-__8AAFwQbQAc-L8ZUw4rqyk_OWdYX4-V8crqiWlJ1dhl",
             .lazy = true,
         },
+        // Keep the headers aligned with the ZisK revision in guest/runtime/Cargo.toml.
+        .zisk = .{
+            .url = "git+https://github.com/0xPolygonHermez/zisk.git#64a1f1664184e76053686745d50c6b9aaa51b034",
+            .hash = "N-V-__8AAEvwMwPXtJw3bXxW61D75FIB9uUtB-6QzaYKaR_2",
+            .lazy = true,
+        },
         // Imported by build.zig before lazy dependencies can be requested.
         .translate_c = .{
             .url = "git+https://codeberg.org/ziglang/translate-c.git#02ff0c523fb92a38939b04d0145c4a9602a74d56",

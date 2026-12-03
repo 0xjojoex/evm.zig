@@ -1468,6 +1468,11 @@ fn addGuest(
         config.runtime_root,
         &.{.{ .name = "guest_payload", .module = payload_mod }},
     );
+    if (backend == .zisk) {
+        const zisk_dep = b.lazyDependency("zisk", .{}) orelse return;
+        root_mod.addIncludePath(zisk_dep.path("ziskasm/lang/c/include"));
+        root_mod.addCSourceFile(.{ .file = b.path("guest/runtime/zisk/evm.c"), .flags = &.{} });
+    }
     if (provider_path_option) |path| {
         root_mod.addObjectFile(.{ .cwd_relative = path });
     } else if (backend == .sp1) {
