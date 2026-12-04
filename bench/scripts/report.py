@@ -52,7 +52,7 @@ def main() -> int:
     checkpoint_path = resolve_path(args.checkpoint) if args.checkpoint else out_dir / "evmz-checkpoint.json"
     report_path = resolve_path(args.report) if args.report else out_dir / "report.md"
 
-    env = collect_environment(args)
+    env = collect_environment(args, raw_dir)
     vm_loop_rows = run_vm_loop(args, raw_dir)
     kernel_rows = run_kernel(args, raw_dir, out_dir)
 
@@ -106,14 +106,14 @@ def resolve_path(value: str | Path) -> Path:
     return (BENCH_DIR / path).resolve()
 
 
-def collect_environment(args: argparse.Namespace) -> dict[str, Any]:
+def collect_environment(args: argparse.Namespace, raw_dir: Path) -> dict[str, Any]:
     return {
         "generated_at": dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
         "platform": f"{platform.system()} {platform.machine()}",
         "zig": command_version([args.zig_exe, "version"]),
         "profile": args.profile,
         "native_keccak": args.native_keccak,
-        "keccak_provider": args.native_keccak if args.profile == "native" else "zkvm",
+        "keccak_provider": kernel_keccak_provider(args, raw_dir),
         "secp256k1_provider": "libsecp256k1" if args.profile == "native" else "zkvm",
         "rustc": tool_major_version(command_version(["rustc", "+1.96.0", "--version"])),
         "cargo": tool_major_version(command_version(["cargo", "+1.96.0", "--version"])),
@@ -309,6 +309,19 @@ def build_profile_args(args: argparse.Namespace) -> list[str]:
         f"-Dprofile={args.profile}",
         f"-Dnative-keccak={args.native_keccak}",
     ]
+
+
+def kernel_keccak_provider(args: argparse.Namespace, raw_dir: Path) -> str:
+    """Asks the kernel runner which backend evmz resolved `--native-keccak` to."""
+    if args.profile != "native":
+        return "zkvm"
+    stdout, _ = run_command(
+        "keccak-provider",
+        [args.zig_exe, "build", f"-Doptimize={args.optimize}", *build_profile_args(args), "kernel", "--", "--keccak-provider"],
+        BENCH_DIR,
+        raw_dir,
+    )
+    return stdout.strip()
 
 
 def run_kernel(args: argparse.Namespace, raw_dir: Path, out_dir: Path) -> list[dict[str, Any]]:
