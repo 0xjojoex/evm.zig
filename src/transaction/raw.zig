@@ -625,6 +625,8 @@ fn inspectTyped(typed: transaction_envelope.TypedEnvelope) Error!Counts {
     return counts;
 }
 
+const max_frame_items = std.math.maxInt(u8);
+
 fn inspectFrame(payload: []const u8) Error!Counts {
     var cursor = rlp.Cursor.init(payload);
     var fields = try cursor.nextList();
@@ -643,6 +645,12 @@ fn inspectFrame(payload: []const u8) Error!Counts {
     _ = try fields.next(); // sender
     counts.frames = try inspectLists(try fields.next());
     counts.signatures = try inspectLists(try fields.next());
+    // The decoder sizes its storage from these counts before any fork check,
+    // and a one-byte item decodes into a much larger value. No frame spec
+    // admits more than `maxInt(u8)` frames or keys (`Params.max_frames`,
+    // `KeyedNonces.max_keys`), so larger counts are rejected here.
+    if (counts.frames > max_frame_items or counts.nonce_keys > max_frame_items)
+        return error.InvalidTransactionFormat;
     _ = try fields.next(); // fees
     counts.blob_hashes = try inspectFixedList(try fields.next(), 32);
     try fields.expectDone();
@@ -878,4 +886,47 @@ fn dynamicFeeTransactionForTest(allocator: std.mem.Allocator, malformed_y_parity
     out[0] = 0x02;
     @memcpy(out[1..], payload.written());
     return out;
+}
+
+test "raw decoder bounds frame envelope counts before sizing storage" {
+    const envelope = struct {
+        /// A type-6 envelope whose nonce key list holds `key_count` zero keys and
+        /// whose frame and signature lists are empty.
+        fn frameEnvelopeWithKeys(allocator: std.mem.Allocator, key_count: usize) ![]u8 {
+            var body: std.ArrayList(u8) = .empty;
+            defer body.deinit(allocator);
+            try body.append(allocator, 0x01); // chain_id
+            try appendListPrefix(allocator, &body, key_count);
+            try body.appendNTimes(allocator, 0x80, key_count); // nonce_keys
+            try body.append(allocator, 0x80); // nonce_seq
+            try body.append(allocator, 0x94);
+            try body.appendNTimes(allocator, 0, Address.len); // sender
+            try body.appendSlice(allocator, &.{ 0xc0, 0xc0, 0xc2, 0x80, 0x80, 0xc0 }); // frames, signatures, fees, blobs
+
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(allocator);
+            try out.append(allocator, type_id.frame);
+            try appendListPrefix(allocator, &out, body.items.len);
+            try out.appendSlice(allocator, body.items);
+            return out.toOwnedSlice(allocator);
+        }
+
+        fn appendListPrefix(allocator: std.mem.Allocator, out: *std.ArrayList(u8), len: usize) !void {
+            if (len < 56) return out.append(allocator, @intCast(0xc0 + len));
+            const len_bytes: u8 = if (len <= 0xff) 1 else 2;
+            try out.append(allocator, 0xf7 + len_bytes);
+            if (len_bytes == 2) try out.append(allocator, @intCast(len >> 8));
+            try out.append(allocator, @truncate(len));
+        }
+    };
+    const allocator = std.testing.allocator;
+    const at_limit = try envelope.frameEnvelopeWithKeys(allocator, std.math.maxInt(u8));
+    defer allocator.free(at_limit);
+    var decoded = try decodeRaw(allocator, at_limit);
+    defer decoded.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, std.math.maxInt(u8)), decoded.tx.nonce_keys.?.len);
+
+    const above_limit = try envelope.frameEnvelopeWithKeys(allocator, std.math.maxInt(u8) + 1);
+    defer allocator.free(above_limit);
+    try std.testing.expectError(error.InvalidTransactionFormat, decodeRaw(allocator, above_limit));
 }

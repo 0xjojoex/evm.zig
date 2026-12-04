@@ -1736,3 +1736,20 @@ fn expectHex(actual: []const u8, expected_hex: []const u8) !void {
     _ = try std.fmt.hexToBytes(expected, expected_hex);
     try std.testing.expectEqualSlices(u8, expected, actual);
 }
+
+test "BlockSTF counts no blob gas for a frame transaction where frames are inactive" {
+    const Revision = @import("revision.zig").Revision;
+    const Latest = t.Vm(.latest).?;
+    comptime std.debug.assert(!Latest.spec.transaction.framesActive());
+    const tx: transaction.Transaction = .{
+        .kind = .frame,
+        .sender = address.addr(0x1234),
+        .gas_limit = 0,
+        .blob_hashes = &.{ 1, 2, 3 },
+    };
+    // Validation rejects the kind; the block's blob gas must not count it first.
+    try std.testing.expectEqual(@as(u64, 0), try block_stf.transactionBlobGasUsed(Revision.latest, Latest, &tx));
+    var blob_tx = tx;
+    blob_tx.kind = .blob;
+    try std.testing.expect(try block_stf.transactionBlobGasUsed(Revision.latest, Latest, &blob_tx) > 0);
+}

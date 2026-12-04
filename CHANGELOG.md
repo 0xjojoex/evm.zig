@@ -103,6 +103,11 @@ Releases follow [the release policy](https://github.com/0xjojoex/evm.zig/blob/ma
   gas, and `ValidationError` gains `type_6_tx_pre_fork` and the EEST-named
   `type_6_invalid_frame_format`, `type_6_invalid_signature` and
   `type_6_invalid_frame_execution` rejections.
+- On forks without frame transactions, a type-`0x06` transaction in a block
+  now decodes and is rejected as `type_6_tx_pre_fork` instead of failing the
+  block's decode with `UnsupportedTransactionType`; its blob hashes do not
+  count toward the block's blob gas. The decoder rejects a frame envelope with
+  more than 255 frames or nonce keys before sizing its storage.
 
 ### Fixed
 
