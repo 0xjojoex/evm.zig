@@ -5,7 +5,7 @@ const Translator = @import("translate_c").Translator;
 // are forwarded verbatim to the evmz dependency, which resolves the accelerated
 // backends against the profile and target.
 const Profile = enum { native, zkvm };
-const KeccakBackend = enum { std, xkcp };
+const KeccakOption = enum { auto, std, xkcp };
 
 pub fn build(b: *std.Build) void {
     const test_filters = b.option([]const []const u8, "test-filter", "Compile only matching tests (repeatable)") orelse &.{};
@@ -23,7 +23,7 @@ pub fn build(b: *std.Build) void {
         "Only run micro benchmark tests whose names contain this filter",
     );
     const profile = b.option(Profile, "profile", "Build profile") orelse .native;
-    const native_keccak = b.option(KeccakBackend, "native-keccak", "Native Keccak backend") orelse .xkcp;
+    const native_keccak = b.option(KeccakOption, "native-keccak", "Native Keccak backend") orelse .auto;
 
     const evmz_dep = b.dependency("evmz", .{
         .target = target,

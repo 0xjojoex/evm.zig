@@ -92,10 +92,10 @@ pub fn build(b: *std.Build) void {
     const profile = b.option(Profile, "profile", "Build profile") orelse .native;
     const is_native_profile = profile == .native;
     const requested_native_keccak = b.option(
-        KeccakBackend,
+        KeccakOption,
         "native-keccak",
-        "Native Keccak backend (default xkcp where supported; ignored by profile=zkvm)",
-    ) orelse .xkcp;
+        "Native Keccak backend; auto (default): xkcp on x86_64 and macOS aarch64, else std",
+    ) orelse .auto;
     const native_keccak = resolveNativeKeccak(profile, target, requested_native_keccak);
     const pic = b.option(bool, "pic", "Build the public evmz module as position-independent code") orelse false;
     const evmz_build = EvmzBuildConfig{
@@ -721,6 +721,7 @@ fn addZiskConfig(b: *std.Build) void {
 
 // `b.option` validates and lists these in `zig build --help`
 const Profile = enum { native, zkvm };
+const KeccakOption = enum { auto, std, xkcp };
 const KeccakBackend = enum { std, xkcp };
 // Membership is resolved in `src/t.zig`.
 const TestForks = enum { head, dev, all };
@@ -729,18 +730,39 @@ const TestForks = enum { head, dev, all };
 /// Each revision is one exact engine, so the default keeps the archive small.
 const CApiRevisions = enum { recent, all };
 
-/// Accelerated backends only exist for the architectures we build assembly for,
-/// and never under the zkVM profile.
+/// `auto` picks the measured-faster backend for the target; an explicit choice
+/// is honored, or the build fails where it cannot be. The zkVM profile routes
+/// Keccak through its accelerators, so it ignores the option.
 fn resolveNativeKeccak(
     profile: Profile,
     target: std.Build.ResolvedTarget,
-    requested: KeccakBackend,
+    requested: KeccakOption,
 ) KeccakBackend {
-    if (profile != .native or requested != .xkcp) return .std;
-    return switch (target.result.cpu.arch) {
-        .x86_64, .aarch64, .riscv64 => .xkcp,
-        else => .std,
+    if (profile != .native) return .std;
+    const arch = target.result.cpu.arch;
+    const xkcp_builds = switch (arch) {
+        .x86_64, .aarch64, .riscv64 => true,
+        else => false,
     };
+    switch (requested) {
+        .std => return .std,
+        .xkcp => {
+            if (!xkcp_builds) std.process.fatal(
+                "-Dnative-keccak=xkcp is not available for {t}; use auto or std",
+                .{arch},
+            );
+            return .xkcp;
+        },
+        // Neoverse-V2 issues the SHA3 instructions XKCP's aarch64 lane uses on
+        // one pipe, so std is 2x faster there and XKCP's plain C only matches
+        // it. Apple cores issue them on every SIMD pipe. riscv64 has only the
+        // plain C lane.
+        .auto => return if (arch == .x86_64 or
+            (arch == .aarch64 and target.result.os.tag == .macos))
+            .xkcp
+        else
+            .std,
+    }
 }
 
 fn buildOptions(

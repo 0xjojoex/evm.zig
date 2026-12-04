@@ -90,7 +90,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--zig-exe", default="zig")
     parser.add_argument("--optimize", default="fast")
     parser.add_argument("--profile", choices=("native", "zkvm"), default="native")
-    parser.add_argument("--native-keccak", choices=("std", "xkcp"), default="xkcp")
+    parser.add_argument("--native-keccak", choices=("auto", "std", "xkcp"), default="auto")
     parser.add_argument("--spec", default="amsterdam")
     parser.add_argument("--txs", type=int, default=200_000, help="transactions per batch")
     parser.add_argument("--repeats", type=int, default=10, help="measured batches")

@@ -79,7 +79,7 @@ back to its default and the build succeeds.
 | `.optimize` | `.debug` | Optimization mode for evmz's modules. Forward your own: evmz's exported modules keep the mode they were built with, so without it evmz builds as Debug inside your `fast` build |
 | `.core = false` | `true` | Export only pure-Zig `rlp`, `mpt`, and `ssz` without fetching C/C++ crypto dependencies |
 | `.profile = .zkvm` | `.native` | Route crypto and precompiles through the `zkvm_accelerators.h` C ABI |
-| `.@"native-keccak" = .std` | `.xkcp` | Use `std` Keccak instead of XKCP assembly (`x86_64`, `aarch64`, `riscv64`) |
+| `.@"native-keccak" = .xkcp` | `.auto` | Keccak backend. `.auto` picks XKCP on `x86_64` and macOS `aarch64`, `std` elsewhere; `.xkcp` (`x86_64`, `aarch64`, `riscv64`) and `.std` force one |
 | `.@"stateless-schema" = &.{"0x1501"}` | every known schema | Stateless wire schema ids compiled into the guest input router |
 | `.pic = true` | `false` | Build position-independent code |
 

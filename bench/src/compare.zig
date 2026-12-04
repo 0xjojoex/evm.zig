@@ -45,7 +45,7 @@ const Options = struct {
     zig_exe: []const u8 = "zig",
     optimize: []const u8 = "fast",
     profile: []const u8 = "native",
-    native_keccak: []const u8 = "xkcp",
+    native_keccak: []const u8 = "auto",
     support_min: ?[]const u8 = null,
     support_max: ?[]const u8 = null,
     engines: std.ArrayList(Engine) = .empty,
@@ -751,7 +751,7 @@ fn parseProfile(allocator: std.mem.Allocator, value: []const u8) ![]const u8 {
 }
 
 fn parseNativeKeccak(allocator: std.mem.Allocator, value: []const u8) ![]const u8 {
-    if (!std.mem.eql(u8, value, "std") and !std.mem.eql(u8, value, "xkcp")) {
+    if (std.meta.stringToEnum(enum { auto, std, xkcp }, value) == null) {
         return error.UnsupportedNativeKeccak;
     }
     return allocator.dupe(u8, value);
