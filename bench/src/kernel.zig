@@ -110,6 +110,10 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             printUsage();
             return;
+        } else if (std.mem.eql(u8, arg, "--keccak-provider")) {
+            try stdout.print("{s}\n", .{evmz.crypto.keccak_provider_name});
+            try stdout.flush();
+            return;
         } else if (std.mem.eql(u8, arg, "--case")) {
             const value = args.next() orelse return error.MissingCase;
             try selected_cases.append(allocator, parseCase(value) orelse return error.InvalidCase);
@@ -223,6 +227,7 @@ fn printUsage() void {
         \\  --spec <name>           fork spec, default latest
         \\  --fixtures-dir <path>   kernel fixture directory, default fixtures/kernel
         \\  --no-header             omit CSV header
+        \\  --keccak-provider       print the Keccak backend evmz was built with and exit
         \\
         \\Cases:
         \\  capture-stack-16, capture-stack-256, capture-stack-1024,

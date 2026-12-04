@@ -28,6 +28,15 @@ Releases follow [the release policy](https://github.com/0xjojoex/evm.zig/blob/ma
   `encodedLen`, and `hash` are unchanged and still reject `extra_data` longer
   than 32 bytes. Experimental.
 
+### Changed
+
+- `native-keccak` defaults to the new `.auto`, which selects XKCP on `x86_64`
+  and macOS `aarch64` and `std` Keccak everywhere else, including Linux
+  `aarch64`, where XKCP's SHA3-instruction lane is half as fast as `std` on
+  Neoverse-V2. An explicit `.xkcp` or `.std` is always honored; `.xkcp` now
+  fails the build on an architecture without an XKCP build instead of
+  silently falling back to `std`. `profile = .zkvm` still ignores the option.
+
 ### Fixed
 
 - `evmz --version` and `evmz-eest --version` report the package version from

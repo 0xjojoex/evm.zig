@@ -4,7 +4,7 @@ const std = @import("std");
 // are forwarded verbatim to the evmz dependency, which resolves the accelerated
 // backends against the profile and target.
 const Profile = enum { native, zkvm };
-const KeccakBackend = enum { std, xkcp };
+const KeccakOption = enum { auto, std, xkcp };
 
 const Example = struct {
     name: []const u8,
@@ -23,7 +23,7 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const profile = b.option(Profile, "profile", "Build profile") orelse .native;
-    const native_keccak = b.option(KeccakBackend, "native-keccak", "Native Keccak backend") orelse .xkcp;
+    const native_keccak = b.option(KeccakOption, "native-keccak", "Native Keccak backend") orelse .auto;
     const selected_path = b.option(
         []const u8,
         "example-name",
