@@ -1,0 +1,104 @@
+name: CodSpeed
+
+# Tracks evmz against its own history on the long-lived state-test fixture lane
+# (bench/src/tx_fixture.zig). CPU simulation runs on GitHub's runners and uses no
+# CodSpeed credits; walltime runs on CodSpeed's Zen 5 bare-metal runner, which
+# bills every job minute, so it only runs on main and on request.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - "build.zig"
+      - "build.zig.zon"
+      - "src/**"
+      - "pkg/**"
+      - "tools/fixtures.zig"
+      - "tools/statetest/**"
+      - "bench/build.zig"
+      - "bench/build.zig.zon"
+      - "bench/src/tx_fixture.zig"
+      - "bench/fixtures/tx/**"
+      - ".github/workflows/codspeed.yml"
+  # Also lets CodSpeed backfill baselines.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codspeed-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  INSTRUMENT_HOOKS_COMMIT: b8a85ec76ec832541cf0379a391d4014e63b1253
+
+jobs:
+  simulation:
+    name: CPU simulation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Fetch instrument-hooks
+        run: |
+          dir="$RUNNER_TEMP/instrument-hooks"
+          git init -q "$dir"
+          git -C "$dir" fetch -q --depth 1 https://github.com/CodSpeedHQ/instrument-hooks "$INSTRUMENT_HOOKS_COMMIT"
+          git -C "$dir" checkout -q FETCH_HEAD
+
+      - name: Build
+        working-directory: bench
+        # Valgrind does not run AVX-512, so target AVX2 instead of the runner's CPU.
+        run: >-
+          zig build install-tx-fixture -Doptimize=ReleaseFast -Dcpu=x86_64_v3
+          -Dcodspeed-hooks="$RUNNER_TEMP/instrument-hooks"
+
+      - name: Run benchmarks
+        uses: CodSpeedHQ/action@v5
+        with:
+          mode: simulation
+          working-directory: bench
+          run: zig-out/bin/evmz-tx-fixture fixtures/tx/*.json
+
+  walltime:
+    name: Walltime (Zen 5)
+    if: github.event_name != 'pull_request'
+    runs-on: codspeed-macro-x64-ryzen-9950x-ubuntu-24-04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Fetch instrument-hooks
+        run: |
+          dir="$RUNNER_TEMP/instrument-hooks"
+          git init -q "$dir"
+          git -C "$dir" fetch -q --depth 1 https://github.com/CodSpeedHQ/instrument-hooks "$INSTRUMENT_HOOKS_COMMIT"
+          git -C "$dir" checkout -q FETCH_HEAD
+
+      - name: Build
+        working-directory: bench
+        run: >-
+          zig build install-tx-fixture -Doptimize=ReleaseFast
+          -Dcodspeed-hooks="$RUNNER_TEMP/instrument-hooks"
+
+      - name: Run benchmarks
+        uses: CodSpeedHQ/action@v5
+        with:
+          mode: walltime
+          working-directory: bench
+          run: zig-out/bin/evmz-tx-fixture fixtures/tx/*.json
