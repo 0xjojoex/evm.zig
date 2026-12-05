@@ -146,7 +146,57 @@ pub const ExecutionHeader = struct {
         defer allocator.free(encoded);
         return crypto.keccak256(encoded);
     }
+
+    /// Inverse of `encodeShapeAlloc`. `raw` is exactly one canonical RLP list
+    /// of the 15 base fields followed by up to 8 optional fields, which fill
+    /// the optional fields in canonical order, so the result always passes
+    /// `validateShape`. Applies no chain rule: no revision surface and no
+    /// `extra_data` limit. The caller validates the header next. `extra_data`
+    /// borrows from `raw`.
+    ///
+    /// The decoder accepts only canonical RLP, so `encodeShapeAlloc` of the
+    /// result reproduces `raw` byte for byte and `shapeHash` equals its
+    /// Keccak-256.
+    ///
+    /// Experimental, like the rest of the shape-only header API.
+    pub fn decodeShape(raw: []const u8) rlp.ParseError!ExecutionHeader {
+        var root = rlp.Cursor.init(raw);
+        var fields = try root.nextList();
+        try root.expectDone();
+
+        var header: ExecutionHeader = .{
+            .parent_hash = try nextFixed(&fields, 32),
+            .ommers_hash = try nextFixed(&fields, 32),
+            .coinbase = .fromBytes(try nextFixed(&fields, 20)),
+            .state_root = try nextFixed(&fields, 32),
+            .transactions_root = try nextFixed(&fields, 32),
+            .receipts_root = try nextFixed(&fields, 32),
+            .logs_bloom = try nextFixed(&fields, 256),
+            .difficulty = try fields.nextInt(u256),
+            .number = try fields.nextInt(u64),
+            .gas_limit = try fields.nextInt(u64),
+            .gas_used = try fields.nextInt(u64),
+            .timestamp = try fields.nextInt(u64),
+            .extra_data = try fields.nextBytes(),
+            .prev_randao = try nextFixed(&fields, 32),
+            .nonce = try nextFixed(&fields, 8),
+        };
+        if (!fields.isDone()) header.base_fee_per_gas = try fields.nextInt(u256);
+        if (!fields.isDone()) header.withdrawals_root = try nextFixed(&fields, 32);
+        if (!fields.isDone()) header.blob_gas_used = try fields.nextInt(u64);
+        if (!fields.isDone()) header.excess_blob_gas = try fields.nextInt(u64);
+        if (!fields.isDone()) header.parent_beacon_block_root = try nextFixed(&fields, 32);
+        if (!fields.isDone()) header.requests_hash = try nextFixed(&fields, 32);
+        if (!fields.isDone()) header.block_access_list_hash = try nextFixed(&fields, 32);
+        if (!fields.isDone()) header.slot_number = try fields.nextInt(u64);
+        try fields.expectDone();
+        return header;
+    }
 };
+
+fn nextFixed(fields: *rlp.Cursor, comptime len: usize) rlp.ParseError![len]u8 {
+    return (try fields.nextBytesExact(len))[0..len].*;
+}
 
 const SharedHeader = struct {
     parent_hash: [32]u8,
@@ -401,6 +451,129 @@ test "shape encoding rejects a gap in the optional fields" {
     header = testHeader(.frontier);
     header.slot_number = 1;
     try std.testing.expectError(error.HeaderSurfaceMismatch, header.validateShape());
+}
+
+test "shape decoding round trips every optional-field prefix against both encoders" {
+    var extra_data: [40]u8 = undefined;
+    for (&extra_data, 0..) |*byte, i| byte.* = @truncate(i *% 13 +% 5);
+    const full = ExecutionHeader{
+        .parent_hash = @splat(0x01),
+        .ommers_hash = @splat(0x02),
+        .coinbase = .fromBytes(@splat(0x03)),
+        .state_root = @splat(0x04),
+        .transactions_root = @splat(0x05),
+        .receipts_root = @splat(0x06),
+        .logs_bloom = @splat(0x07),
+        .difficulty = 0x0802,
+        .number = 0x0903,
+        .gas_limit = 0x0a04,
+        .gas_used = 0x0b05,
+        .timestamp = 0x0c06,
+        .extra_data = &extra_data,
+        .prev_randao = @splat(0x0d),
+        .nonce = @splat(0x0e),
+        .base_fee_per_gas = 0x0f07,
+        .withdrawals_root = @splat(0x10),
+        .blob_gas_used = 0x1108,
+        .excess_blob_gas = 0x1209,
+        .parent_beacon_block_root = @splat(0x13),
+        .requests_hash = @splat(0x14),
+        .block_access_list_hash = @splat(0x15),
+        .slot_number = 0x160a,
+    };
+    // Optional-field count of each Ethereum revision's wire surface.
+    const surfaces = [_]struct { optional: usize, revision: Revision }{
+        .{ .optional = 0, .revision = .frontier },
+        .{ .optional = 1, .revision = .london },
+        .{ .optional = 2, .revision = .shanghai },
+        .{ .optional = 5, .revision = .cancun },
+        .{ .optional = 6, .revision = .prague },
+        .{ .optional = 8, .revision = .amsterdam },
+    };
+
+    for (0..9) |optional| {
+        var header = full;
+        if (optional < 8) header.slot_number = null;
+        if (optional < 7) header.block_access_list_hash = null;
+        if (optional < 6) header.requests_hash = null;
+        if (optional < 5) header.parent_beacon_block_root = null;
+        if (optional < 4) header.excess_blob_gas = null;
+        if (optional < 3) header.blob_gas_used = null;
+        if (optional < 2) header.withdrawals_root = null;
+        if (optional < 1) header.base_fee_per_gas = null;
+
+        const raw = try header.encodeShapeAlloc(std.testing.allocator);
+        defer std.testing.allocator.free(raw);
+        const decoded = try ExecutionHeader.decodeShape(raw);
+        try std.testing.expectEqualDeep(header, decoded);
+        try std.testing.expect(@intFromPtr(decoded.extra_data.ptr) >= @intFromPtr(raw.ptr));
+        try std.testing.expect(@intFromPtr(decoded.extra_data.ptr) < @intFromPtr(raw.ptr) + raw.len);
+
+        const again = try decoded.encodeShapeAlloc(std.testing.allocator);
+        defer std.testing.allocator.free(again);
+        try std.testing.expectEqualSlices(u8, raw, again);
+
+        for (surfaces) |surface| {
+            if (surface.optional != optional) continue;
+            var ethereum = header;
+            ethereum.extra_data = extra_data[0..32];
+            const by_revision = try ethereum.encodeAlloc(std.testing.allocator, surface.revision);
+            defer std.testing.allocator.free(by_revision);
+            const parsed = try ExecutionHeader.decodeShape(by_revision);
+            try std.testing.expectEqualDeep(ethereum, parsed);
+            try parsed.validate(surface.revision);
+        }
+    }
+}
+
+test "shape decoding rejects malformed and non-canonical headers" {
+    const amsterdam = try testHeader(.amsterdam).encodeShapeAlloc(std.testing.allocator);
+    defer std.testing.allocator.free(amsterdam);
+    const amsterdam_payload = (try rlp.parseExact(amsterdam)).payload();
+    const frontier = try testHeader(.frontier).encodeShapeAlloc(std.testing.allocator);
+    defer std.testing.allocator.free(frontier);
+    const frontier_payload = (try rlp.parseExact(frontier)).payload();
+
+    // A byte after the header list.
+    const trailing = try std.mem.concat(std.testing.allocator, u8, &.{ amsterdam, &.{0x80} });
+    defer std.testing.allocator.free(trailing);
+    try std.testing.expectError(error.TrailingBytes, ExecutionHeader.decodeShape(trailing));
+
+    // A 24th field after `slot_number`.
+    const extra_field = try testList(&.{ amsterdam_payload, &.{0x01} });
+    defer std.testing.allocator.free(extra_field);
+    try std.testing.expectError(error.TrailingBytes, ExecutionHeader.decodeShape(extra_field));
+
+    // 14 fields: the 9-byte nonce item is dropped.
+    const short = try testList(&.{frontier_payload[0 .. frontier_payload.len - 9]});
+    defer std.testing.allocator.free(short);
+    try std.testing.expectError(error.InputTooShort, ExecutionHeader.decodeShape(short));
+
+    // `slot_number` 0x56 with a leading zero byte.
+    try std.testing.expectEqual(@as(u8, 0x56), amsterdam_payload[amsterdam_payload.len - 1]);
+    const leading_zero = try testList(&.{
+        amsterdam_payload[0 .. amsterdam_payload.len - 1],
+        &.{ 0x82, 0x00, 0x56 },
+    });
+    defer std.testing.allocator.free(leading_zero);
+    try std.testing.expectError(error.NonCanonicalInteger, ExecutionHeader.decodeShape(leading_zero));
+
+    // `slot_number` 0x56 as a one-byte string instead of the byte itself.
+    const long_byte = try testList(&.{
+        amsterdam_payload[0 .. amsterdam_payload.len - 1],
+        &.{ 0x81, 0x56 },
+    });
+    defer std.testing.allocator.free(long_byte);
+    try std.testing.expectError(error.NonCanonicalSingleByte, ExecutionHeader.decodeShape(long_byte));
+}
+
+/// RLP list whose payload is `parts` concatenated.
+fn testList(parts: []const []const u8) ![]u8 {
+    const payload = try std.mem.concat(std.testing.allocator, u8, parts);
+    defer std.testing.allocator.free(payload);
+    var prefix_buffer: [rlp.max_length_prefix_bytes]u8 = undefined;
+    const prefix = rlp.listPrefix(&prefix_buffer, payload.len);
+    return std.mem.concat(std.testing.allocator, u8, &.{ prefix, payload });
 }
 
 fn testHeader(revision: Revision) ExecutionHeader {
