@@ -64,13 +64,15 @@ jobs:
 
       - name: Run benchmarks
         uses: CodSpeedHQ/action@v5
-        env:
-          # Debug level makes the runner print valgrind's logs when a run fails.
-          CODSPEED_LOG: debug
         with:
           mode: simulation
           working-directory: bench
-          run: zig-out/bin/evmz-tx-fixture fixtures/tx/*.json
+          # Callgrind's memory grows with every opcode the tail-call interpreter runs:
+          # one burntpix iteration peaks at 1.75 GB, and onchain-lm-v2 and snailtracer
+          # run longer. Those three long loops run only under walltime.
+          run: >-
+            ls fixtures/tx/*.json | grep -vE '/(burntpix|onchain-lm-v2|snailtracer)\.json$'
+            | xargs zig-out/bin/evmz-tx-fixture
 
   walltime:
     name: Walltime (Zen 5)
