@@ -197,12 +197,12 @@ pub fn ExecutionType(comptime Program: type) type {
                     PreludeError,
                     self.executor,
                     self.claim,
-                    input,
+                    &input,
                     value,
                     mode,
                 )
             else
-                try Program.transactInBlock(self.executor, self.claim, input, mode);
+                try Program.transactInBlock(self.executor, self.claim, &input, mode);
 
             return switch (outcome) {
                 .rejected => |reason| .{ .rejected = reason },

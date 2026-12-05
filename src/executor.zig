@@ -448,13 +448,15 @@ pub fn ExecutorType(
 
         fn validateScopeContext(self: *const Executor, context: ExecutionContext) void {
             self.requireTransactionScope();
-            std.debug.assert(self.execution_context.?.eql(context));
+            // The comparison is not free; an unsafe build would still evaluate it.
+            if (std.debug.runtime_safety) std.debug.assert(self.execution_context.?.eql(context));
         }
 
         fn validateScopeRoot(self: *const Executor, root: ScopeRoot) void {
             self.requireTransactionScope();
             std.debug.assert(self.scope_root != null);
-            std.debug.assert(std.meta.eql(self.scope_root.?, root));
+            // The comparison is not free; an unsafe build would still evaluate it.
+            if (std.debug.runtime_safety) std.debug.assert(std.meta.eql(self.scope_root.?, root));
         }
 
         /// Open a manual call transaction scope.
@@ -1056,6 +1058,16 @@ pub fn ExecutorType(
             std.debug.assert(!self.state.hasOpenCheckpoint());
             std.debug.assert(!self.hasCurrentTransaction());
             self.state.discardAccepted();
+            self.execution_context = null;
+            self.scope_root = null;
+        }
+
+        /// `discardAccepted`, keeping rows loaded from the reader warm in the
+        /// world; see `State.discardAcceptedKeepingRows`.
+        pub fn discardAcceptedKeepingRows(self: *Executor) void {
+            std.debug.assert(!self.state.hasOpenCheckpoint());
+            std.debug.assert(!self.hasCurrentTransaction());
+            self.state.discardAcceptedKeepingRows();
             self.execution_context = null;
             self.scope_root = null;
         }
@@ -2236,7 +2248,7 @@ pub fn ExecutorType(
             const target_alive = if (try self.state.getAccount(.fromAddress(options.recipient))) |account|
                 account.nonce != 0 or
                     account.balance != 0 or
-                    !std.mem.eql(u8, &account.code_hash, &evmz.crypto.keccak256_empty)
+                    !evmz.crypto.digestEql(account.code_hash, evmz.crypto.keccak256_empty)
             else
                 false;
 

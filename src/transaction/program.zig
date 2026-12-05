@@ -102,7 +102,7 @@ pub fn ProgramType(
             mode: InstrumentationMode,
 
             pub fn transact(self: Instrumented, input_value: Input) Error!Outcome {
-                return @errorCast(Self.transactOwned(self.executor, input_value, null, null, self.mode));
+                return @errorCast(Self.transactOwned(self.executor, &input_value, null, null, self.mode));
             }
         };
 
@@ -112,7 +112,7 @@ pub fn ProgramType(
         /// rollback-armed `Executed` owner, which the caller must retain or
         /// discard before reusing this Executor.
         pub fn transact(executor: *Executor, input_value: Input) Error!Outcome {
-            return @errorCast(Self.transactOwned(executor, input_value, null, null, .normal));
+            return @errorCast(Self.transactOwned(executor, &input_value, null, null, .normal));
         }
 
         /// Borrow a transaction facade that records state observations.
@@ -128,7 +128,7 @@ pub fn ProgramType(
         pub fn transactInBlock(
             executor: *Executor,
             claim: block.Claim,
-            input_value: Input,
+            input_value: *const Input,
             mode: InstrumentationMode,
         ) Error!Outcome {
             return @errorCast(Self.transactOwned(executor, input_value, claim, null, mode));
@@ -138,7 +138,7 @@ pub fn ProgramType(
             comptime PreludeError: type,
             executor: *Executor,
             claim: block.Claim,
-            input_value: Input,
+            input_value: *const Input,
             prelude: PreludeBinding(PreludeError),
             mode: InstrumentationMode,
         ) (Error || PreludeError)!Outcome {
@@ -150,9 +150,11 @@ pub fn ProgramType(
         /// its audited error set with one `@errorCast`. Keeping the body free of
         /// a `PreludeError` parameter means a chain's non-empty prelude set never
         /// duplicates the validation/preparation/execution machine code.
+        /// Takes the input by pointer: the runtime keeps `input_value` for the whole
+        /// transaction, and the address of a by-value parameter forces a copy.
         fn transactOwned(
             executor: *Executor,
-            input_value: Input,
+            input_value: *const Input,
             claim: ?block.Claim,
             prelude: ?ErasedPreludeBinding,
             mode: InstrumentationMode,
@@ -166,7 +168,7 @@ pub fn ProgramType(
 
             var runtime: Runtime = .{
                 .executor = executor,
-                .input_value = &input_value,
+                .input_value = input_value,
                 .mode = mode,
                 .prelude = if (prelude) |value| .{ .pending = value } else .none,
             };

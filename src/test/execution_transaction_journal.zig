@@ -373,7 +373,7 @@ const SidecarBlock = struct {
         const outcome = try BlockProgram.transactInBlock(
             self.executor,
             self.claim,
-            .{ .tx = tx, .journal = self.journal },
+            &.{ .tx = tx, .journal = self.journal },
             .normal,
         );
         return switch (outcome) {

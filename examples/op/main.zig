@@ -627,7 +627,7 @@ pub fn OpVm(comptime op_spec: OpSpec) type {
 
             pub fn transact(self: *BlockExecution, tx: OpTransaction) OpBlockError!OpBlockOutcome {
                 const outcome =
-                    try Program.transactInBlock(self.executor, self.claim, .{
+                    try Program.transactInBlock(self.executor, self.claim, &.{
                         .env = self.env,
                         .tx = tx,
                     }, .normal);
@@ -1041,7 +1041,7 @@ test "typed block prelude propagates its non-empty error and rolls back" {
             PreludeError,
             &vm.executor,
             claim,
-            .{
+            &.{
                 .env = .{ .chain_id = 10, .gas_limit = 30_000_000 },
                 .tx = .{ .deposit = .{
                     .source_hash = @as([32]u8, @splat(0x56)),

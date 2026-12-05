@@ -216,7 +216,7 @@ pub const CounterBlock = struct {
         const outcome = try CounterProgram.transactInBlock(
             self.executor,
             self.claim,
-            .{ .tx = tx },
+            &.{ .tx = tx },
             .normal,
         );
         return switch (outcome) {
