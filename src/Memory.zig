@@ -21,8 +21,7 @@ pub const Expansion = struct {
 pub const Storage = if (use_limb_word_io)
     std.array_list.Aligned(u8, .of(u64))
 else
-    // non-rv64 probably do no need align, need test
-    ArrayList(u8);
+    std.array_list.Aligned(u8, .@"32");
 
 /// Stable coordinates into EVM memory. Resolve only while the owning frame is
 /// alive; the backing allocation may move as memory expands.
