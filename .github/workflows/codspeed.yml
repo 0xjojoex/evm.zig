@@ -1,0 +1,49 @@
+name: CodSpeed
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  # Lets CodSpeed trigger backtest runs to build the initial history.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write # OIDC authentication with CodSpeed
+
+concurrency:
+  group: codspeed-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  benchmarks:
+    name: CodSpeed benchmarks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+          use-cache: ${{ github.event_name != 'pull_request' }}
+          cache-size-limit: 512
+
+      # A fixed CPU baseline keeps the generated code, and so the simulated cost, the same on
+      # every runner. Valgrind also cannot run AVX-512 code that `native` could select.
+      - name: Build the CodSpeed harness
+        working-directory: bench
+        run: zig build codspeed -Doptimize=ReleaseFast -Dcpu=x86_64_v3
+
+      - name: Run the benchmarks
+        uses: CodSpeedHQ/action@v5
+        with:
+          mode: simulation
+          working-directory: bench
+          run: ./zig-out/bin/evmz-codspeed

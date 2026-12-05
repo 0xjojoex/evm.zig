@@ -14,6 +14,41 @@ lifecycle, and inner-loop data structures.
 | Cross-engine transaction scoreboard | `zig build bench-tx-loop-compare` | `zig build tx-loop-compare` | The transaction loop on `evmz` and `evm2` (`evmone` on request), with a gas cross-check |
 | Inner-loop microbench | `zig build bench-micro` | `zig build micro` | zBench microbenchmarks (`arithmetic`, `sdiv`, `mulmod`, `sparse-hash-map`, `overlay`) |
 | Code analysis | `zig build bench-code-analysis` | `zig build code-analysis` | Bytecode jumpdest analysis timing and morphology |
+| CodSpeed (CI) | — | `zig build codspeed` | VM-loop fixtures and transaction-loop cases in CodSpeed CPU simulation; see [CodSpeed harness](#codspeed-harness) |
+
+## CodSpeed harness
+
+`zig build codspeed` builds `zig-out/bin/evmz-codspeed`, which the
+[CodSpeed](https://codspeed.io) workflow (`.github/workflows/codspeed.yml`) runs on
+every pull request and on `main`. CodSpeed measures it in CPU simulation, which
+counts instructions and simulated cache and memory costs, so results do not depend
+on runner load. Each pull request gets a report comparing every benchmark with
+`main`.
+
+The harness links CodSpeed's `instrument-hooks` C library from the
+`vendor/instrument-hooks` git submodule. It runs each benchmark once inside the
+measurement window, on the Amsterdam spec:
+
+- `vm_loop::<fixture>`: the `zig build compare` fixture set, one bound-interpreter
+  `execute()` call each, with deployment, bytecode analysis and frame setup outside
+  the window (the `vm-loop --engine evmz` scope).
+- `tx_loop::<case>[code_cache|no_code_cache]`: a batch of 100 complete legacy
+  transactions on a long-lived VM (the `tx-loop` scope).
+
+Run it locally with the [CodSpeed CLI](https://codspeed.io/docs/cli):
+
+```sh
+git submodule update --init bench/vendor/instrument-hooks
+cd bench
+zig build codspeed -Doptimize=ReleaseFast -Dcpu=x86_64_v3
+codspeed run -m simulation -- ./zig-out/bin/evmz-codspeed
+codspeed run -m simulation -- ./zig-out/bin/evmz-codspeed --filter erc20
+```
+
+`-Dcpu=x86_64_v3` matches CI: a fixed CPU baseline keeps the generated code the
+same on every machine, and Valgrind cannot run AVX-512 code. Without the runner the
+binary runs every benchmark once, unmeasured, as a smoke test; `--list` prints the
+benchmark names.
 
 ## Published snapshots
 

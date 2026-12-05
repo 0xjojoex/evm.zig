@@ -320,6 +320,31 @@ pub fn build(b: *std.Build) void {
     }
 
     {
+        // `vendor/instrument-hooks` is a git submodule: run
+        // `git submodule update --init bench/vendor/instrument-hooks` before this step.
+        const hooks_dir = "vendor/instrument-hooks";
+        const codspeed_mod = benchModule(b, "src/codspeed.zig", target, optimize, evmz_mod);
+        codspeed_mod.addImport("build_options", vm_loop_options_mod);
+        codspeed_mod.link_libc = true;
+        codspeed_mod.addIncludePath(b.path(hooks_dir ++ "/includes"));
+        codspeed_mod.addCSourceFile(.{
+            .file = b.path(hooks_dir ++ "/dist/core.c"),
+            .flags = &.{
+                "-std=c11",
+                "-w",
+                "-fno-sanitize=undefined",
+            },
+        });
+        const codspeed = b.addExecutable(.{
+            .name = "evmz-codspeed",
+            .root_module = codspeed_mod,
+        });
+        const install_codspeed = b.addInstallArtifact(codspeed, .{});
+        b.step("codspeed", "Build the CodSpeed benchmark harness (zig-out/bin/evmz-codspeed)")
+            .dependOn(&install_codspeed.step);
+    }
+
+    {
         const bench_tests_mod = benchModule(b, "src/test.zig", target, optimize, evmz_mod);
         bench_tests_mod.addImport("build_options", vm_loop_options_mod);
         const bench_tests = b.addTest(.{
