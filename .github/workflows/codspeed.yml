@@ -64,6 +64,9 @@ jobs:
 
       - name: Run benchmarks
         uses: CodSpeedHQ/action@v5
+        env:
+          # Debug level makes the runner print valgrind's logs when a run fails.
+          CODSPEED_LOG: debug
         with:
           mode: simulation
           working-directory: bench
