@@ -532,7 +532,7 @@ fn deployRuntime(
     return deployRuntimeForVm(ExactVm, allocator, host, contract_code);
 }
 
-fn loadRuntimeCode(
+pub fn loadRuntimeCode(
     comptime revision: evmz.eth.Revision,
     io: std.Io,
     allocator: std.mem.Allocator,

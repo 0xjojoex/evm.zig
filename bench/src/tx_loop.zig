@@ -12,11 +12,11 @@ const common = @import("common.zig");
 
 const Address = evmz.Address;
 
-const sender = evmz.addr(0x1000000000000000000000000000000000000001);
+pub const sender = evmz.addr(0x1000000000000000000000000000000000000001);
 const recipient = evmz.addr(0x3000000000000000000000000000000000000003);
 const coinbase = evmz.addr(0xc000000000000000000000000000000000000000);
 
-const sender_balance: u256 = 1 << 100;
+pub const sender_balance: u256 = 1 << 100;
 const base_fee = 7;
 const gas_price = 10;
 const block_gas_limit = 60_000_000;
@@ -40,7 +40,7 @@ const selector_benchmark = 0x30627b7c;
 const selector_balance_of = 0x70a08231;
 const selector_transfer = 0xa9059cbb;
 
-const Options = struct {
+pub const Options = struct {
     case: Case = .eth_transfer,
     spec: evmz.eth.Revision = .amsterdam,
     repeats: usize = 5,
@@ -56,7 +56,7 @@ const Options = struct {
     }
 };
 
-const Case = enum {
+pub const Case = enum {
     /// 1 wei legacy transfer to an existing codeless account. Never enters the interpreter.
     eth_transfer,
     /// Zero-value call to a contract whose runtime is `STOP`: the smallest transaction that
@@ -95,7 +95,7 @@ const Receipt = struct {
     created: ?Address,
 };
 
-fn Runner(comptime Engine: type) type {
+pub fn Runner(comptime Engine: type) type {
     return struct {
         const Self = @This();
 
@@ -184,7 +184,7 @@ fn Runner(comptime Engine: type) type {
         }
 
         /// Brings state to the steady point the timed loop repeats and measures its gas.
-        fn prepare(
+        pub fn prepare(
             self: *Self,
             io: std.Io,
             allocator: std.mem.Allocator,
@@ -244,7 +244,7 @@ fn Runner(comptime Engine: type) type {
         }
 
         /// Runs `txs` workload transactions and returns the elapsed time.
-        fn runBatch(self: *Self, workload: *const Workload, txs: usize) !u64 {
+        pub fn runBatch(self: *Self, workload: *const Workload, txs: usize) !u64 {
             const call: Call = .{
                 .to = workload.to,
                 .value = workload.value,

@@ -1,5 +1,7 @@
 # evmz
 
+[![CodSpeed](https://img.shields.io/endpoint?url=https://codspeed.io/badge.json)](https://app.codspeed.io/0xjojoex/evm.zig?utm_source=badge)
+
 A fast, composable EVM execution engine in Zig.
 
 An Ethereum specification — opcode dispatch table, gas schedule, precompiles,
