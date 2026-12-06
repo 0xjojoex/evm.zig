@@ -577,13 +577,37 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
             return @call(.always_tail, dispatch.entries[ip[0]], .{ ip + 1, sp, gas, ctx, dispatch });
         }
 
+        /// Whether a subtraction's borrow is a branch condition for free. It is
+        /// where the subtraction sets a carry flag. RISC-V has no flags, so the
+        /// borrow costs a register copy there and comparing first is shorter.
+        const charge_by_borrow = switch (@import("builtin").cpu.arch) {
+            .x86_64, .aarch64 => true,
+            else => false,
+        };
+
+        /// Asserts that `gas` and `cost` are not negative.
         inline fn chargeGas(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, cost: i64) ?i64 {
-            if (cost > gas) {
+            std.debug.assert(gas >= 0 and cost >= 0);
+            if (comptime !charge_by_borrow) {
+                if (cost > gas) {
+                    @branchHint(.unlikely);
+                    _ = ctx.finish(ip, sp, gas, .out_of_gas);
+                    return null;
+                }
+                return gas - cost;
+            }
+            // Subtract first and branch on the borrow: comparing first costs every
+            // opcode a second instruction. Neither operand is negative, so the
+            // unsigned borrow is exactly `cost > gas`.
+            const next_gas, const borrow = @subWithOverflow(@as(u64, @intCast(gas)), @as(u64, @intCast(cost)));
+            if (borrow != 0) {
                 @branchHint(.unlikely);
-                _ = ctx.finish(ip, sp, gas, .out_of_gas);
+                // An out-of-gas halt zeroes the frame's gas, so the gas left
+                // before the charge is not kept alive for this path.
+                _ = ctx.finish(ip, sp, 0, .out_of_gas);
                 return null;
             }
-            return gas - cost;
+            return @bitCast(next_gas);
         }
 
         inline fn halt(ctx: *Context, ip: [*]const u8, sp: [*]u256, gas: i64, reason: Interpreter.FrameHalt) TailStatus {
