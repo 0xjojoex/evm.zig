@@ -70,6 +70,8 @@ pub fn parseVector(
         "currentExcessBlobGas",
         "currentBlobBaseFee",
         "currentChainId",
+        // EVM2's benchmark fixtures spell it this way.
+        "currentChainID",
         "previousHash",
     });
     try rejectUnknownKeys(&indexes, &.{ "data", "gas", "value" });
@@ -141,7 +143,10 @@ pub fn parseEnv(
 ) !evmz.Env {
     const base_fee = if (env.get("currentBaseFee")) |v| try parseU256FromValue(v) else 0;
     return .{
-        .chain_id = if (env.get("currentChainId")) |v| try parseU256FromValue(v) else config.chain_id,
+        .chain_id = if (env.get("currentChainId") orelse env.get("currentChainID")) |v|
+            try parseU256FromValue(v)
+        else
+            config.chain_id,
         .coinbase = if (env.get("currentCoinbase")) |v| try parseAddressFromValue(v) else evmz.addr(0),
         .number = if (env.get("currentNumber")) |v| try parseU64FromValue(v) else 0,
         .slot_number = if (env.get("slotNumber")) |v| try parseU64FromValue(v) else 0,
