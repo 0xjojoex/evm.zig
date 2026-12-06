@@ -8,8 +8,9 @@
 //! is measured, in batches, so no clock read lands inside an iteration.
 //!
 //! Under the CodSpeed runner (`CODSPEED_RUNNER_MODE` set), the loop reports
-//! through instrument-hooks: CPU simulation measures one warm iteration, and
-//! walltime writes its rounds to `$CODSPEED_PROFILE_FOLDER/results`. Otherwise
+//! through instrument-hooks: CPU simulation measures one fixed batch of warm
+//! iterations, sized by gas, and walltime writes its rounds to
+//! `$CODSPEED_PROFILE_FOLDER/results`. Otherwise
 //! each fixture prints `name,fork,gas,iters,min_ns,median_ns,max_ns`, from
 //! per-iteration means of each round.
 const std = @import("std");
@@ -26,6 +27,11 @@ const warmup_ns = 500 * std.time.ns_per_ms;
 /// Warm iterations before the measured one under CPU simulation, where every
 /// iteration costs the same and wall time is meaningless.
 const simulation_warmup_iters = 2;
+/// Gas one CPU-simulation window spends. Callgrind clears its simulated caches
+/// when a window opens, so a short transaction measured alone costs mostly cold
+/// misses; batching iterations up to this much gas amortizes them. Gas, unlike
+/// wall time, gives the same batch on every run.
+const simulation_window_gas = 2_000_000;
 
 const Mode = enum {
     local,
@@ -202,6 +208,7 @@ fn Bench(comptime revision: evmz.eth.Revision) type {
             }
 
             if (mode == .simulation) {
+                self.iterations = @max(1, simulation_window_gas / gas);
                 try hooks.startBenchmark();
                 try self.measured();
                 try hooks.stopBenchmark();
