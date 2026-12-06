@@ -107,6 +107,57 @@ pub fn build(b: *std.Build) void {
     }
 
     {
+        const fixtures_mod = b.createModule(.{
+            .root_source_file = evmz_dep.path("tools/fixtures.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "evmz", .module = evmz_mod }},
+        });
+        const statetest_mod = b.createModule(.{
+            .root_source_file = evmz_dep.path("tools/statetest/root.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "evmz", .module = evmz_mod },
+                .{ .name = "fixtures", .module = fixtures_mod },
+            },
+        });
+        const tx_fixture_mod = benchModule(b, "src/tx_fixture.zig", target, optimize, evmz_mod);
+        tx_fixture_mod.addImport("statetest", statetest_mod);
+        // A checkout of CodSpeed's instrument-hooks at a pinned commit; see
+        // .github/workflows/codspeed.yml. Without it the runner only runs locally.
+        const codspeed_hooks = b.option(
+            []const u8,
+            "codspeed-hooks",
+            "instrument-hooks checkout to link into the tx-fixture runner",
+        );
+        const tx_fixture_options = b.addOptions();
+        tx_fixture_options.addOption(bool, "codspeed", codspeed_hooks != null);
+        tx_fixture_mod.addImport("build_options", tx_fixture_options.createModule());
+        if (codspeed_hooks) |dir| {
+            const hooks_root: std.Build.LazyPath = .{ .cwd_relative = dir };
+            tx_fixture_mod.addIncludePath(hooks_root.path(b, "includes"));
+            tx_fixture_mod.addCSourceFile(.{
+                .file = hooks_root.path(b, "dist/core.c"),
+                // Generated third-party C: its warnings are harmless, and its macOS branch is
+                // generated for x86_64, where uintptr_t and uint64_t are distinct types.
+                .flags = &.{ "-w", "-Wno-incompatible-pointer-types" },
+            });
+        }
+        const tx_fixture = b.addExecutable(.{
+            .name = "evmz-tx-fixture",
+            .root_module = tx_fixture_mod,
+        });
+        b.installArtifact(tx_fixture);
+
+        const run_tx_fixture = b.addRunArtifact(tx_fixture);
+        run_tx_fixture.addPassthruArgs();
+        b.step("tx-fixture", "Run the long-lived state-test fixture benchmark").dependOn(&run_tx_fixture.step);
+        b.step("install-tx-fixture", "Install only the tx-fixture runner")
+            .dependOn(&b.addInstallArtifact(tx_fixture, .{}).step);
+    }
+
+    {
         const run = b.addSystemCommand(&.{
             "cargo",           "+1.96.0",         "run", "--quiet", "--release", "--locked",
             "--manifest-path", "evm2/Cargo.toml", "--",  "tx-loop",
