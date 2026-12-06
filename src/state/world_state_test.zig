@@ -252,6 +252,28 @@ test "access hints reserve the block-lifetime row maps" {
     state.discardAttempt(attempt);
 }
 
+test "reserved rows admit without allocating and count every retained byte" {
+    var backing = TestReader{};
+    var counting = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var world = state_types.OpenWorld.init(counting.allocator(), backing.reader());
+    defer world.deinit(counting.allocator());
+
+    try world.reserveRows(.{ .accounts = 3, .storage_keys = 40 });
+    const allocations = counting.allocations;
+    const allocated_bytes = counting.allocated_bytes;
+
+    for (1..4) |n| _ = try world.resolveAccount(word(n), .required_observed);
+    const account = world.findAccount(word(1)).?;
+    for (0..40) |key| _ = try world.resolveStorage(account, key, .required_observed);
+
+    // Parent rows are admitted alongside the rows, so they are reserved and
+    // counted with them.
+    try std.testing.expectEqual(allocations, counting.allocations);
+    try std.testing.expectEqual(allocated_bytes, counting.allocated_bytes);
+    const retained = counting.allocated_bytes - counting.freed_bytes;
+    try std.testing.expectEqual(retained, world.allocationBytes());
+}
+
 test "retained account writes advance accepted state" {
     var backing = TestReader{};
     var state = initState(std.testing.allocator, backing.reader());

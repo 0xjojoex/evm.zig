@@ -18,7 +18,7 @@ const crypto = @import("../crypto.zig");
 const InMemoryPreparedPool = @This();
 
 allocator: std.mem.Allocator,
-entries: std.AutoHashMap([32]u8, Bytecode),
+entries: std.HashMap([32]u8, Bytecode, crypto.DigestContext, std.hash_map.default_max_load_percentage),
 active_executions: usize = 0,
 /// Sum of semantic bytecode lengths, excluding padding and jumpdest maps.
 retained_code_bytes: usize = 0,
@@ -26,7 +26,7 @@ retained_code_bytes: usize = 0,
 pub fn init(allocator: std.mem.Allocator) InMemoryPreparedPool {
     return .{
         .allocator = allocator,
-        .entries = std.AutoHashMap([32]u8, Bytecode).init(allocator),
+        .entries = std.HashMap([32]u8, Bytecode, crypto.DigestContext, std.hash_map.default_max_load_percentage).init(allocator),
     };
 }
 

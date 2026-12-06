@@ -106,7 +106,8 @@ fn initializeRoot(
             .charge_call_target => {},
         },
         .create => |create| {
-            std.debug.assert(std.meta.eql(root_init, execution.RootExecutionInit{}));
+            // The comparison is not free; an unsafe build would still evaluate it.
+            if (std.debug.runtime_safety) std.debug.assert(std.meta.eql(root_init, execution.RootExecutionInit{}));
             try executor.warmAccount(create.sender);
         },
     }

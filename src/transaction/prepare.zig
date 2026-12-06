@@ -1,5 +1,3 @@
-const std = @import("std");
-
 const address = @import("../address.zig");
 const crypto = @import("../crypto.zig");
 const gas = @import("gas.zig");
@@ -69,7 +67,7 @@ pub fn Runtime(comptime spec: ExactSpec) type {
             const rejects_non_delegating = transaction.rejectsNonDelegatingSenderCode(view.kind);
             if (sender_account) |account| {
                 if (rejects_non_delegating) {
-                    validation_input.sender_code_kind = if (std.mem.eql(u8, &account.code_hash, &crypto.keccak256_empty))
+                    validation_input.sender_code_kind = if (crypto.digestEql(account.code_hash, crypto.keccak256_empty))
                         .empty
                     else code_kind: {
                         const code = try input.state.code(view.sender, account.code_hash);

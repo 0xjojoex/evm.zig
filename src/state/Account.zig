@@ -37,7 +37,7 @@ code_hash: [32]u8 = crypto.keccak256_empty,
 pub fn isEip161Empty(self: Account) bool {
     return self.nonce == 0 and
         self.balance == 0 and
-        std.mem.eql(u8, &self.code_hash, &crypto.keccak256_empty);
+        crypto.digestEql(self.code_hash, crypto.keccak256_empty);
 }
 
 test "EIP-161 emptiness ignores storage and tracks each field" {

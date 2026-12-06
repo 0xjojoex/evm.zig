@@ -20,7 +20,7 @@ pub const no_index: u32 = std.math.maxInt(u32);
 
 backend: ?Backend,
 scratch_allocator: std.mem.Allocator,
-transient_entries: std.AutoHashMap([32]u8, Bytecode.View),
+transient_entries: std.HashMap([32]u8, Bytecode.View, crypto.DigestContext, std.hash_map.default_max_load_percentage),
 owned_entries: std.ArrayList(Bytecode),
 /// Two remembered hash to view resolutions with round-robin eviction.
 /// Two slots for commonly shape for delegatecall proxy patterns.
@@ -46,7 +46,7 @@ pub fn init(scratch_allocator: std.mem.Allocator, maybe_backend: ?Backend) Execu
     return .{
         .backend = active_backend,
         .scratch_allocator = scratch_allocator,
-        .transient_entries = std.AutoHashMap([32]u8, Bytecode.View).init(scratch_allocator),
+        .transient_entries = std.HashMap([32]u8, Bytecode.View, crypto.DigestContext, std.hash_map.default_max_load_percentage).init(scratch_allocator),
         .owned_entries = .empty,
     };
 }

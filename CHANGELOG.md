@@ -45,9 +45,23 @@ Releases follow [the release policy](https://github.com/0xjojoex/evm.zig/blob/ma
   denominator, for chains that tune them. It returns `null` when either is
   zero. `nextBaseFee` now calls it with `BaseFeeParams.ethereum` and returns
   the same results as before. Experimental.
+- `Executor.discardAcceptedKeepingRows` and `State.discardAcceptedKeepingRows`
+  discard accepted changes like `discardAccepted`, but keep every row loaded
+  from the reader and reset it to its parent value, so the next attempt on the
+  same parent skips the reader for those rows. The caller must keep the reader
+  serving that same parent state; nothing checks it. Kept rows are never
+  evicted, and each discard resets all of them. Worlds without
+  `resetRowsToParent`, which `state.OpenWorld` adds, drop their rows as before.
+  Experimental.
+- `crypto.digestEql` compares two 32-byte digests, and `crypto.DigestContext`
+  is a hash-map context for digest keys that uses a digest's first 8 bytes as
+  its hash.
 
 ### Changed
 
+- `transactInBlock` and `transactInBlockWithPrelude` on `Vm.Program` types take
+  the transaction input as `*const Input` instead of by value, which removes a
+  copy of the input on every transaction. Callers pass `&input`.
 - `native-keccak` defaults to the new `.auto`, which selects XKCP on `x86_64`
   and macOS `aarch64` and `std` Keccak everywhere else, including Linux
   `aarch64`, where XKCP's SHA3-instruction lane is half as fast as `std` on

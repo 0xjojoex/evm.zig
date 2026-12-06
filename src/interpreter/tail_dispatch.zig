@@ -16,7 +16,27 @@ const trace = @import("../trace.zig");
 
 const CallFrame = Interpreter.CallFrame;
 
-const TailStatus = enum {
+/// Write a stack word as one 32-byte store on x86_64. Results computed in
+/// general registers otherwise leave as four 8-byte stores, and the next
+/// handler's 32-byte load of the word cannot forward from them.
+inline fn storeWord(slot: *u256, value: u256) void {
+    if (comptime @import("builtin").cpu.arch == .x86_64) {
+        const vector: *align(1) volatile @Vector(4, u64) = @ptrCast(slot);
+        vector.* = @bitCast(value);
+    } else {
+        slot.* = value;
+    }
+}
+
+const handler_cc: std.lang.CallingConvention = switch (@import("builtin").cpu.arch) {
+    // No callee-saved registers: a handler that needs scratch registers does not
+    // push and pop them on every opcode. Every handler in a tail chain shares it.
+    .x86_64 => .{ .x86_64_preserve_none = .{} },
+    .aarch64 => .{ .aarch64_preserve_none = .{} },
+    else => .auto,
+};
+
+const TailStatus = enum(u8) {
     done,
     out_of_gas,
     thrown,
@@ -130,7 +150,7 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
         // byte to decode (one past the handler's own opcode byte).
         const DispatchTable = struct { entries: [256]*const Handler };
         // Carry the table address across tail calls instead of reconstructing it per opcode.
-        const Handler = fn (ip: [*]const u8, sp: [*]u256, next_gas: i64, *Context, *const DispatchTable) TailStatus;
+        const Handler = fn (ip: [*]const u8, sp: [*]u256, next_gas: i64, *Context, *const DispatchTable) callconv(handler_cc) TailStatus;
 
         const JumpDestMaskInt = std.DynamicBitSetUnmanaged.MaskInt;
 
@@ -256,7 +276,7 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
         fn TracedHandler(comptime opcode_byte: u8) type {
             comptime std.debug.assert(traced);
             return struct {
-                fn run(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+                fn run(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
                     const opcode_ip = ip - 1;
                     const pc = ctx.pcOf(opcode_ip);
 
@@ -316,7 +336,7 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
         fn BuiltinHandler(comptime opcode_byte: u8) type {
             const opcode: Opcode = @fromBackingInt(@intCast(opcode_byte));
             return struct {
-                fn run(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+                fn run(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
                     const info = spec.instruction.entry(opcode_byte).info;
                     const next_gas = chargeGas(ip, sp, gas, ctx, info.static_gas) orelse return .out_of_gas;
                     if (comptime writeProtectedBuiltin(opcode)) {
@@ -578,20 +598,20 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
             ctx.err = err;
         }
 
-        fn tailStop(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+        fn tailStop(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
             _ = dispatch;
             ctx.frame.halt(.stop);
             return ctx.finish(ip, sp, gas, .done);
         }
 
-        fn tailInvalid(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+        fn tailInvalid(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
             _ = dispatch;
             return halt(ctx, ip, sp, gas, .invalid_opcode);
         }
 
         fn CustomHandler(comptime opcode_byte: u8, comptime Custom: type) type {
             return struct {
-                fn run(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+                fn run(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
                     const info = spec.instruction.entry(opcode_byte).info;
                     const next_gas = chargeGas(ip, sp, gas, ctx, info.static_gas) orelse return .out_of_gas;
                     if (!ctx.hasStack(sp, info.stack_in)) return halt(ctx, ip, sp, next_gas, .stack_underflow);
@@ -612,7 +632,7 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
             };
         }
 
-        fn tailSload(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+        fn tailSload(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
             const key_slot = sp - 1;
             ctx.frame.gas_left = gas;
             const value = Storage.sloadAfterPop(ctx.frame, key_slot[0]) catch |err| {
@@ -624,7 +644,7 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
             return tailNext(ip, sp, ctx.frame.gas_left, ctx, dispatch);
         }
 
-        fn tailSstore(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+        fn tailSstore(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
             const next_sp = sp - 2;
             const key = (sp - 1)[0];
             const value = next_sp[0];
@@ -640,7 +660,7 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
             return tailNext(ip, next_sp, ctx.frame.gas_left, ctx, dispatch);
         }
 
-        fn tailTload(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+        fn tailTload(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
             const slot = sp - 1;
             const recipient: evmz.AddressWord = .fromAddress(ctx.frame.msg.recipient);
             const value = ctx.frame.host.getTransientStorage(recipient, slot[0]) catch |err| {
@@ -651,7 +671,7 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
             return tailNext(ip, sp, gas, ctx, dispatch);
         }
 
-        fn tailTstore(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+        fn tailTstore(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
             const nsp = sp - 2;
             const key = (sp - 1)[0];
             const recipient: evmz.AddressWord = .fromAddress(ctx.frame.msg.recipient);
@@ -662,7 +682,7 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
             return tailNext(ip, nsp, gas, ctx, dispatch);
         }
 
-        fn tailMcopy(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+        fn tailMcopy(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
             const nsp = sp - 3;
             const dest_word = (sp - 1)[0];
             const source_word = (sp - 2)[0];
@@ -683,7 +703,7 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
             return tailNext(ip, nsp, final_gas, ctx, dispatch);
         }
 
-        fn tailExp(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+        fn tailExp(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
             const base = (sp - 1)[0];
             const exponent = (sp - 2)[0];
             const nsp = sp - 1;
@@ -696,11 +716,11 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
 
         fn BinaryHandler(comptime op: BinaryOp) type {
             return struct {
-                fn run(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+                fn run(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
                     const a = (sp - 1)[0];
                     const b = (sp - 2)[0];
                     const nsp = sp - 1;
-                    (nsp - 1)[0] = switch (op) {
+                    const result: u256 = switch (op) {
                         .add => a +% b,
                         .mul => a *% b,
                         .sub => a -% b,
@@ -724,6 +744,7 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
                             break :blk if (((b >> sign_bit) & 1) != 0) b | ~mask else b & mask;
                         },
                     };
+                    storeWord(&(nsp - 1)[0], result);
                     return tailNext(ip, nsp, gas, ctx, dispatch);
                 }
             };
@@ -731,14 +752,15 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
 
         fn TernaryHandler(comptime op: TernaryOp) type {
             return struct {
-                fn run(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+                fn run(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
                     const a = (sp - 1)[0];
                     const b = (sp - 2)[0];
                     const result_slot = sp - 3;
-                    result_slot[0] = switch (op) {
+                    const result: u256 = switch (op) {
                         .add_mod => uint256.addMod(a, b, result_slot[0]),
                         .mul_mod => uint256.mulMod(a, b, result_slot[0]),
                     };
+                    storeWord(&result_slot[0], result);
                     return tailNext(ip, sp - 2, gas, ctx, dispatch);
                 }
             };
@@ -746,7 +768,7 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
 
         fn FrameValueHandler(comptime value: FrameValue) type {
             return struct {
-                fn run(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+                fn run(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
                     if (sp == ctx.stack_limit) return halt(ctx, ip, sp, gas, .stack_overflow);
                     sp[0] = switch (value) {
                         .address => ctx.frame.msg.recipient.toU256(),
@@ -763,7 +785,7 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
 
         fn ContextValueHandler(comptime value: ContextValue) type {
             return struct {
-                fn run(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+                fn run(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
                     if (sp == ctx.stack_limit) return halt(ctx, ip, sp, gas, .stack_overflow);
                     const execution_context = ctx.frame.execution_context;
                     sp[0] = switch (value) {
@@ -786,7 +808,7 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
 
         fn HostValueHandler(comptime value: HostValue) type {
             return struct {
-                fn run(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+                fn run(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
                     if (comptime value == .self_balance) {
                         if (sp == ctx.stack_limit) return halt(ctx, ip, sp, gas, .stack_overflow);
                         const result = ctx.frame.host.getBalance(.fromAddress(ctx.frame.msg.recipient)) catch |err| {
@@ -815,7 +837,7 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
             };
         }
 
-        fn tailExtcodecopy(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+        fn tailExtcodecopy(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
             const nsp = sp - 4;
             const target_address: evmz.AddressWord = .fromU256((sp - 1)[0]);
             const dest_offset_word = (sp - 2)[0];
@@ -854,7 +876,7 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
             return tailNext(ip, nsp, final_gas, ctx, dispatch);
         }
 
-        fn tailBlockhash(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+        fn tailBlockhash(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
             const slot = sp - 1;
             const execution_context = ctx.frame.execution_context;
             const current_number: u256 = execution_context.block.number;
@@ -869,7 +891,7 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
             return tailNext(ip, sp, gas, ctx, dispatch);
         }
 
-        fn tailBlobhash(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+        fn tailBlobhash(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
             const slot = sp - 1;
             const execution_context = ctx.frame.execution_context;
             const index = std.math.cast(usize, slot[0]);
@@ -883,7 +905,7 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
         fn ExtendedStackHandler(comptime opcode: Opcode) type {
             comptime std.debug.assert(opcode == .DUPN or opcode == .SWAPN or opcode == .EXCHANGE);
             return struct {
-                fn run(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+                fn run(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
                     if (comptime opcode == .EXCHANGE) {
                         const n, const m = immediate.decodeExchangeImmediate(ip[0]) orelse
                             return halt(ctx, ip, sp, gas, .invalid_opcode);
@@ -920,7 +942,7 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
                 opcode == .DELEGATECALL or opcode == .CREATE2 or opcode == .STATICCALL or
                 opcode == .SELFDESTRUCT);
             return struct {
-                fn run(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+                fn run(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
                     ctx.spill(ip, sp, gas);
                     (switch (opcode) {
                         .CREATE => System.create(ctx.frame),
@@ -946,7 +968,7 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
 
         fn CopyHandler(comptime source_kind: CopySource) type {
             return struct {
-                fn run(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+                fn run(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
                     const nsp = sp - 3;
                     const dest_offset_word = (sp - 1)[0];
                     const source_offset_word = (sp - 2)[0];
@@ -987,7 +1009,7 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
 
         fn TerminalHandler(comptime terminal_status: TerminalStatus) type {
             return struct {
-                fn run(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+                fn run(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
                     _ = dispatch;
                     const nsp = sp - 2;
                     const offset_word = (sp - 1)[0];
@@ -1008,7 +1030,7 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
         fn LogHandler(comptime topic_count: usize) type {
             if (topic_count > 4) @compileError("LOG supports at most four topics");
             return struct {
-                fn run(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+                fn run(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
                     // Canonical logging pops offset/size before dynamic gas, then
                     // topics only after memory and data gas have succeeded.
                     const args_sp = sp - 2;
@@ -1042,23 +1064,24 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
 
         fn UnaryHandler(comptime op: UnaryOp) type {
             return struct {
-                fn run(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+                fn run(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
                     const slot = sp - 1;
-                    slot[0] = switch (op) {
+                    const result: u256 = switch (op) {
                         .iszero => @intFromBool(slot[0] == 0),
                         .bit_not => ~slot[0],
                         .count_leading_zeros => @clz(slot[0]),
                     };
+                    storeWord(&slot[0], result);
                     return tailNext(ip, sp, gas, ctx, dispatch);
                 }
             };
         }
 
-        fn tailPop(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+        fn tailPop(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
             return tailNext(ip, sp - 1, gas, ctx, dispatch);
         }
 
-        fn tailPush0(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+        fn tailPush0(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
             if (sp == ctx.stack_limit) return halt(ctx, ip, sp, gas, .stack_overflow);
             sp[0] = 0;
             return tailNext(ip, sp + 1, gas, ctx, dispatch);
@@ -1066,14 +1089,14 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
 
         fn PushHandler(comptime opcode: Opcode) type {
             return struct {
-                fn run(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+                fn run(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
                     if (sp == ctx.stack_limit) return halt(ctx, ip, sp, gas, .stack_overflow);
                     const immediate_len: usize = @backingInt(opcode) - @backingInt(Opcode.PUSH0);
                     // `code_base` carries Bytecode.zero_padding_len (33) trailing zero
                     // bytes, so a full-width big-endian load is always in bounds and
                     // preserves truncated-push zero-fill semantics.
                     const immediate_bytes: *const [immediate_len]u8 = @ptrCast(ip);
-                    sp[0] = evmz.uint256.fromBytes(immediate_bytes);
+                    storeWord(&sp[0], evmz.uint256.fromBytes(immediate_bytes));
                     return tailNext(ip + immediate_len, sp + 1, gas, ctx, dispatch);
                 }
             };
@@ -1081,7 +1104,7 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
 
         fn DupHandler(comptime opcode: Opcode) type {
             return struct {
-                fn run(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+                fn run(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
                     const depth = @backingInt(opcode) - @backingInt(Opcode.DUP1) + 1;
                     if (sp == ctx.stack_limit) return halt(ctx, ip, sp, gas, .stack_overflow);
                     sp[0] = (sp - depth)[0];
@@ -1092,7 +1115,7 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
 
         fn SwapHandler(comptime opcode: Opcode) type {
             return struct {
-                fn run(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+                fn run(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
                     const depth = @backingInt(opcode) - @backingInt(Opcode.SWAP1) + 1;
                     const top = sp - 1;
                     const target = top - depth;
@@ -1106,15 +1129,16 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
 
         fn ShiftHandler(comptime op: ShiftOp) type {
             return struct {
-                fn run(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+                fn run(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
                     const shift = (sp - 1)[0];
                     const value = (sp - 2)[0];
                     const nsp = sp - 1;
-                    (nsp - 1)[0] = switch (op) {
+                    const result: u256 = switch (op) {
                         .left => if (shift > std.math.maxInt(u8)) 0 else uint256.shl(value, @as(u8, @intCast(shift))),
                         .right => if (shift > std.math.maxInt(u8)) 0 else value >> @as(u8, @intCast(shift)),
                         .arithmetic => arithmeticShiftRight(value, shift),
                     };
+                    storeWord(&(nsp - 1)[0], result);
                     return tailNext(ip, nsp, gas, ctx, dispatch);
                 }
             };
@@ -1128,14 +1152,14 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
             return @bitCast(signed >> @as(u8, @intCast(shift)));
         }
 
-        fn tailJump(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+        fn tailJump(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
             const nsp = sp - 1;
             const target = std.math.cast(usize, nsp[0]) orelse return halt(ctx, ip, nsp, gas, .invalid_jump);
             if (!ctx.isValidJumpTarget(target)) return halt(ctx, ip, nsp, gas, .invalid_jump);
             return tailJumpTo(target, nsp, gas, ctx, dispatch);
         }
 
-        fn tailJumpi(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+        fn tailJumpi(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
             const nsp = sp - 2;
             if (nsp[0] == 0) return tailNext(ip, nsp, gas, ctx, dispatch);
             const target = std.math.cast(usize, (nsp + 1)[0]) orelse return halt(ctx, ip, nsp, gas, .invalid_jump);
@@ -1154,29 +1178,29 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
             return @call(.always_tail, jumpdest, .{ ip + 1, sp, gas, ctx, dispatch });
         }
 
-        fn tailPc(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+        fn tailPc(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
             if (sp == ctx.stack_limit) return halt(ctx, ip, sp, gas, .stack_overflow);
             sp[0] = ctx.pcOf(ip) - 1;
             return tailNext(ip, sp + 1, gas, ctx, dispatch);
         }
 
-        fn tailMsize(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+        fn tailMsize(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
             if (sp == ctx.stack_limit) return halt(ctx, ip, sp, gas, .stack_overflow);
             sp[0] = ctx.mem_len;
             return tailNext(ip, sp + 1, gas, ctx, dispatch);
         }
 
-        fn tailGas(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+        fn tailGas(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
             if (sp == ctx.stack_limit) return halt(ctx, ip, sp, gas, .stack_overflow);
             sp[0] = @intCast(gas);
             return tailNext(ip, sp + 1, gas, ctx, dispatch);
         }
 
-        fn tailJumpdest(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+        fn tailJumpdest(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
             return tailNext(ip, sp, gas, ctx, dispatch);
         }
 
-        fn tailCalldataLoad(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+        fn tailCalldataLoad(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
             const offset_word = (sp - 1)[0];
             var buffer: [32]u8 = @splat(0);
             if (std.math.cast(usize, offset_word)) |offset| {
@@ -1191,14 +1215,14 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
             return tailNext(ip, sp, gas, ctx, dispatch);
         }
 
-        fn tailMload(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+        fn tailMload(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
             const offset = wordToUsizeOrOog((sp - 1)[0], ip, sp, gas, ctx) orelse return .done;
             const mem_gas = expandMemory(offset, 32, ip, sp, gas, ctx) orelse return memoryFailureStatus(ctx);
             Memory.readWordInto(ctx.mem(), offset, &(sp - 1)[0]);
             return tailNext(ip, sp, mem_gas, ctx, dispatch);
         }
 
-        fn tailMstore(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+        fn tailMstore(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
             const offset = wordToUsizeOrOog((sp - 1)[0], ip, sp, gas, ctx) orelse return .done;
             const memory_len = ctx.mem_len;
             if (memory_len < 32 or offset > memory_len - 32)
@@ -1208,7 +1232,7 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
             return tailNext(ip, nsp, gas, ctx, dispatch);
         }
 
-        fn tailMstoreGrow(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+        fn tailMstoreGrow(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
             @branchHint(.cold);
             // The body validated the offset and admission already charged static gas.
             const offset: usize = @truncate((sp - 1)[0]);
@@ -1216,7 +1240,7 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
             return @call(.always_tail, tailMstore, .{ ip, sp, mem_gas, ctx, dispatch });
         }
 
-        fn tailMstore8(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+        fn tailMstore8(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
             const offset = wordToUsizeOrOog((sp - 1)[0], ip, sp, gas, ctx) orelse return .done;
             const mem_gas = expandMemory(offset, 1, ip, sp, gas, ctx) orelse return memoryFailureStatus(ctx);
             const nsp = sp - 2;
@@ -1224,7 +1248,7 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
             return tailNext(ip, nsp, mem_gas, ctx, dispatch);
         }
 
-        fn tailKeccak256(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) TailStatus {
+        fn tailKeccak256(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
             const offset_word = (sp - 1)[0];
             const size_word = (sp - 2)[0];
             const size = wordToUsizeOrOog(size_word, ip, sp, gas, ctx) orelse return .done;

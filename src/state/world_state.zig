@@ -172,7 +172,7 @@ pub const AccountRow = struct {
     pub fn admitted(current: ?Account) AccountRow {
         return .{
             .current = current,
-            .code_ref = if (std.mem.eql(u8, &accountCodeHash(current), &crypto.keccak256_empty))
+            .code_ref = if (crypto.digestEql(accountCodeHash(current), crypto.keccak256_empty))
                 .empty
             else
                 .missing,
@@ -1326,7 +1326,8 @@ pub fn WorldState(comptime World: type) type {
             const view = self.world.cachedCode(code_hash) orelse
                 self.code.lookup(code_hash) orelse
                 try self.world.loadCode(code_hash);
-            std.debug.assert(std.mem.eql(u8, &view.code_hash, &code_hash));
+            // The comparison is not free; an unsafe build would still evaluate it.
+            if (std.debug.runtime_safety) std.debug.assert(std.mem.eql(u8, &view.code_hash, &code_hash));
             return view;
         }
 
@@ -1343,7 +1344,7 @@ pub fn WorldState(comptime World: type) type {
         pub fn accountHasCode(self: *State, address: AccountKey) !bool {
             const account = (try self.readAccount(address, .{ .accessed = true, .value_read = true })) orelse
                 return false;
-            return !std.mem.eql(u8, &account.code_hash, &crypto.keccak256_empty);
+            return !crypto.digestEql(account.code_hash, crypto.keccak256_empty);
         }
 
         pub fn setBalance(self: *State, address: AccountKey, balance: u256) !void {
@@ -1421,7 +1422,8 @@ pub fn WorldState(comptime World: type) type {
             if (comptime !options.caches_parent_code) return null;
             if (code_bytes.len == 0) return null;
             const view = self.world.cachedCode(crypto.keccak256(code_bytes)) orelse return null;
-            std.debug.assert(std.mem.eql(u8, view.bytes, code_bytes));
+            // The comparison is not free; an unsafe build would still evaluate it.
+            if (std.debug.runtime_safety) std.debug.assert(std.mem.eql(u8, view.bytes, code_bytes));
             return view;
         }
 
@@ -1745,9 +1747,26 @@ pub fn WorldState(comptime World: type) type {
         /// branch snapshots, and resets the generation clock. Attempt ids and
         /// checkpoints must not be reused across this boundary; they carry no epoch.
         pub fn discardAccepted(self: *State) void {
+            self.discardAcceptedRows(.drop);
+        }
+
+        /// `discardAccepted`, but keep every row the reader loaded and reset it
+        /// to its parent value, so the next attempt skips the reader for them.
+        /// Valid only while the reader serves the same parent state. Worlds that
+        /// cannot keep rows drop them.
+        pub fn discardAcceptedKeepingRows(self: *State) void {
+            self.discardAcceptedRows(.keep);
+        }
+
+        fn discardAcceptedRows(self: *State, rows: enum { drop, keep }) void {
             std.debug.assert(!self.transaction_active);
             self.code.truncateIntroduced(self.allocator, 0);
-            self.world.resetRows();
+            if (comptime @hasDecl(World, "resetRowsToParent")) {
+                switch (rows) {
+                    .drop => self.world.resetRows(),
+                    .keep => self.world.resetRowsToParent(),
+                }
+            } else self.world.resetRows();
             self.block_changed_accounts.clearRetainingCapacity();
             self.block_storage_wipes.clearRetainingCapacity();
             self.dirty_storage.clearRetainingCapacity();

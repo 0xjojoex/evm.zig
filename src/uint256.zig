@@ -93,6 +93,8 @@ pub fn smod(a: u256, b: u256) u256 {
 
 pub fn div(a: u256, b: u256) u256 {
     if (b == 0) return 0;
+    // Compilers lower `x / 2**n` to DIV; a shift answers it without Knuth.
+    if (b & (b - 1) == 0) return a >> @intCast(@ctz(b));
     if ((a | b) <= std.math.maxInt(u64)) {
         return @as(u64, @truncate(a)) / @as(u64, @truncate(b));
     }
@@ -102,6 +104,7 @@ pub fn div(a: u256, b: u256) u256 {
 
 pub fn mod(a: u256, b: u256) u256 {
     if (b == 0) return 0;
+    if (b & (b - 1) == 0) return a & (b - 1);
     if ((a | b) <= std.math.maxInt(u64)) {
         return @as(u64, @truncate(a)) % @as(u64, @truncate(b));
     }
@@ -912,6 +915,22 @@ test "limb div and mod cover branch edge vectors" {
 
     for (cases) |case| {
         try expectDivModMatchesBuiltin(case.numerator, case.denominator);
+    }
+}
+
+test "div and mod by every power of two match full division" {
+    const numerators = [_]u256{
+        std.math.maxInt(u256),
+        0xf6376770abd3a36b20394c5664afef1194c801c3f05e42566f085ed24d002bb0,
+        0x478392145435897052,
+        1,
+    };
+    for (numerators) |numerator| {
+        for (0..256) |shift| {
+            const denominator = @as(u256, 1) << @intCast(shift);
+            try std.testing.expectEqual(numerator / denominator, div(numerator, denominator));
+            try std.testing.expectEqual(numerator % denominator, mod(numerator, denominator));
+        }
     }
 }
 

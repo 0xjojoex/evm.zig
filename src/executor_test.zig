@@ -3580,6 +3580,102 @@ test "EIP-161 empty accounts do not exist from Spurious Dragon on" {
     }
 }
 
+test "discardAcceptedKeepingRows serves parent values without the reader" {
+    const Latest = evmz.t.Vm(.latest).?;
+    const target = evmz.addr(0xbbbb);
+    const CountingReader = struct {
+        inner: evmz.state.Reader,
+        reads: usize = 0,
+
+        fn loadAccount(ptr: *anyopaque, address: evmz.Address) anyerror!?evmz.state.Account {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.reads += 1;
+            return self.inner.loadAccount(address);
+        }
+
+        fn loadCode(ptr: *anyopaque, code_hash: [32]u8) anyerror![]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.reads += 1;
+            return self.inner.loadCode(code_hash);
+        }
+
+        fn getStorage(ptr: *anyopaque, address: evmz.Address, key: u256) anyerror!u256 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.reads += 1;
+            return self.inner.getStorage(address, key);
+        }
+
+        const vtable: evmz.state.Reader.VTable = .{
+            .loadAccount = loadAccount,
+            .loadCode = loadCode,
+            .getStorage = getStorage,
+        };
+
+        fn reader(self: *@This()) evmz.state.Reader {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+    };
+
+    var backing = evmz.state.MemoryStore.init(std.testing.allocator);
+    defer backing.deinit();
+    const account = try backing.getOrCreateAccount(target);
+    account.account.balance = 10;
+    try account.storage.put(7, 3);
+    var counting: CountingReader = .{ .inner = backing.reader() };
+
+    var executor = Latest.Executor.init(std.testing.allocator, .{
+        .state = .{ .reader = counting.reader() },
+    });
+    defer executor.deinit();
+
+    // Each attempt writes over the parent; the next must see the parent again,
+    // cold, and only the first may reach the reader.
+    var first_reads: usize = 0;
+    for (0..3) |attempt| {
+        try executor.beginStateTransition(testExecutionContext(target, 100_000));
+        const load = try executor.state.loadStorage(.fromAddress(target), 7);
+        try std.testing.expectEqual(@as(u256, 3), load.value);
+        try std.testing.expectEqual(.cold, load.access_status);
+        try std.testing.expectEqual(@as(u256, 10), try executor.getBalance(target));
+        _ = try executor.state.storeStorage(.fromAddress(target), 7, 9);
+        try executor.addBalance(target, 5);
+        try std.testing.expectEqual(@as(u256, 9), try executor.getStorage(target, 7));
+        executor.acceptStateTransition();
+        executor.discardAcceptedKeepingRows();
+        if (attempt == 0) first_reads = counting.reads;
+    }
+    try std.testing.expect(first_reads != 0);
+    try std.testing.expectEqual(first_reads, counting.reads);
+
+    // `restoreBranch` drops rows admitted after the snapshot. The next row takes
+    // the dropped row's id and must keep its own parent value, not the dropped one's.
+    const dropped = evmz.addr(0xcccc);
+    const kept = evmz.addr(0xdddd);
+    (try backing.getOrCreateAccount(dropped)).account.balance = 20;
+    (try backing.getOrCreateAccount(kept)).account.balance = 30;
+    var snapshot = try executor.branchSnapshot();
+    defer snapshot.deinit();
+    try executor.beginStateTransition(testExecutionContext(target, 100_000));
+    try std.testing.expectEqual(@as(u256, 20), try executor.getBalance(dropped));
+    try executor.addBalance(dropped, 1);
+    executor.acceptStateTransition();
+    executor.restoreBranch(&snapshot);
+
+    try executor.beginStateTransition(testExecutionContext(target, 100_000));
+    try std.testing.expectEqual(@as(u256, 30), try executor.getBalance(kept));
+    try executor.addBalance(kept, 1);
+    executor.acceptStateTransition();
+    executor.discardAcceptedKeepingRows();
+
+    const kept_reads = counting.reads;
+    try executor.beginStateTransition(testExecutionContext(target, 100_000));
+    try std.testing.expectEqual(@as(u256, 30), try executor.getBalance(kept));
+    try std.testing.expectEqual(@as(u256, 10), try executor.getBalance(target));
+    executor.acceptStateTransition();
+    executor.discardAcceptedKeepingRows();
+    try std.testing.expectEqual(kept_reads, counting.reads);
+}
+
 test "pre-Spurious-Dragon retains empty accounts as real state" {
     const TangerineWhistle = evmz.t.Vm(.tangerine_whistle) orelse return error.SkipZigTest;
     const seeded_empty = evmz.addr(0x00e0);

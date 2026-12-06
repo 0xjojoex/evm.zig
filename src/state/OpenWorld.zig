@@ -66,7 +66,7 @@ pub const options: world_state.Options = .{
     .caches_parent_code = true,
 };
 
-const CodeMap = sparse_hash_map.Auto(CodeHash, CodeEntry);
+const CodeMap = sparse_hash_map.WithContext(CodeHash, CodeEntry, crypto.DigestContext);
 const minimum_code_chunk_bytes = 4096;
 
 reader: ?Reader,
@@ -76,6 +76,13 @@ retains_empty_accounts: bool = false,
 accounts: AccountMap,
 storage: StorageMap,
 code: CodeCache,
+/// Parent value each row was admitted with, by dense row id, so
+/// `resetRowsToParent` can keep rows instead of reloading them.
+account_parents: std.ArrayList(?Account) = .empty,
+storage_parents: std.ArrayList(u256) = .empty,
+/// False once seeding has replaced or reordered rows; parents no longer line
+/// up with row ids until the next `resetRows`.
+parents_aligned: bool = true,
 
 pub fn init(allocator: Allocator, reader: ?Reader) OpenWorld {
     return .{
@@ -94,6 +101,8 @@ pub fn initForSpec(allocator: Allocator, comptime spec: anytype, reader: ?Reader
 }
 
 pub fn deinit(self: *OpenWorld, allocator: Allocator) void {
+    self.account_parents.deinit(self.accounts.allocator);
+    self.storage_parents.deinit(self.storage.allocator);
     self.accounts.deinit();
     self.storage.deinit();
     self.code.deinit(allocator);
@@ -158,9 +167,15 @@ pub fn resolveStorage(
 noinline fn admitAccount(self: *OpenWorld, address_word: AddressWord) ResolutionError!AccountId {
     const current = try self.loadAccount(address_word.address());
     try self.accounts.ensureUnusedCapacity(1);
+    if (self.parents_aligned)
+        try self.account_parents.ensureUnusedCapacity(self.accounts.allocator, 1);
     const result = self.accounts.getOrPutAssumeCapacity(address_word);
     std.debug.assert(!result.found_existing);
     result.value_ptr.* = .admitted(current);
+    if (self.parents_aligned) {
+        std.debug.assert(@backingInt(result.entry_id) == self.account_parents.items.len);
+        self.account_parents.appendAssumeCapacity(current);
+    }
     return result.entry_id;
 }
 
@@ -170,9 +185,15 @@ noinline fn admitStorage(self: *OpenWorld, key: StorageKey) ResolutionError!Stor
     else
         0;
     try self.storage.ensureUnusedCapacity(1);
+    if (self.parents_aligned)
+        try self.storage_parents.ensureUnusedCapacity(self.storage.allocator, 1);
     const result = self.storage.getOrPutAssumeCapacity(key);
     std.debug.assert(!result.found_existing);
     result.value_ptr.* = .{ .current = value };
+    if (self.parents_aligned) {
+        std.debug.assert(@backingInt(result.entry_id) == self.storage_parents.items.len);
+        self.storage_parents.appendAssumeCapacity(value);
+    }
     return result.entry_id;
 }
 
@@ -196,7 +217,7 @@ pub fn cachedCode(self: *const OpenWorld, code_hash: CodeHash) ?CodeView {
 /// Parent code by hash: the cache, else the reader. `error.CodeUnavailable`
 /// when there is no reader.
 pub fn loadCode(self: *OpenWorld, code_hash: CodeHash) ResolutionError!CodeView {
-    if (std.mem.eql(u8, &code_hash, &crypto.keccak256_empty)) {
+    if (crypto.digestEql(code_hash, crypto.keccak256_empty)) {
         return .{ .code_hash = code_hash, .bytes = &.{} };
     }
     if (self.cachedCode(code_hash)) |view| return view;
@@ -210,11 +231,33 @@ pub fn loadCode(self: *OpenWorld, code_hash: CodeHash) ResolutionError!CodeView 
 pub fn resetRows(self: *OpenWorld) void {
     self.accounts.clearRetainingCapacity();
     self.storage.clearRetainingCapacity();
+    self.account_parents.clearRetainingCapacity();
+    self.storage_parents.clearRetainingCapacity();
+    self.parents_aligned = true;
 }
 
+/// Reset every row to exactly the row its admission produced, keeping the row
+/// and its index entry so the next access skips the reader. Valid only while
+/// the reader still serves the same parent state the rows were loaded from.
+/// Falls back to `resetRows` when seeding has broken the parent alignment.
+pub fn resetRowsToParent(self: *OpenWorld) void {
+    if (!self.parents_aligned) return self.resetRows();
+    std.debug.assert(self.account_parents.items.len == self.accounts.count());
+    std.debug.assert(self.storage_parents.items.len == self.storage.count());
+    for (self.account_parents.items, 0..) |parent, index|
+        self.accounts.valuePtrById(@fromBackingInt(@intCast(index))).* = .admitted(parent);
+    for (self.storage_parents.items, 0..) |parent, index|
+        self.storage.valuePtrById(@fromBackingInt(@intCast(index))).* = .{ .current = parent };
+}
+
+/// Reserve rows, and the parents that track them, so admitting `hint` more
+/// rows allocates nothing. Parents are skipped once seeding stops tracking them.
 pub fn reserveRows(self: *OpenWorld, hint: AccessHint) !void {
     try self.accounts.ensureUnusedCapacity(@intCast(hint.accounts));
     try self.storage.ensureUnusedCapacity(@intCast(hint.storage_keys));
+    if (!self.parents_aligned) return;
+    try self.account_parents.ensureUnusedCapacity(self.accounts.allocator, hint.accounts);
+    try self.storage_parents.ensureUnusedCapacity(self.storage.allocator, hint.storage_keys);
 }
 
 /// Seed base state the way a reader load would arrive: the account is
@@ -229,6 +272,8 @@ pub fn seedAccount(self: *OpenWorld, address: Address, account_value: MemoryAcco
     if (account.code.len != 0) _ = try self.cacheCode(code_hash, account.code);
 
     const current = self.normalize(account.account);
+    // Seeding replaces values and may reorder storage; parents stop lining up.
+    self.parents_aligned = false;
     const result = try self.accounts.getOrPut(.fromAddress(address));
     if (result.found_existing) {
         const Owned = struct {
@@ -254,6 +299,8 @@ pub fn seedAccount(self: *OpenWorld, address: Address, account_value: MemoryAcco
 pub fn allocationBytes(self: *const OpenWorld) usize {
     return self.accounts.allocationBytes() +
         self.storage.allocationBytes() +
+        self.account_parents.capacity * @sizeOf(?Account) +
+        self.storage_parents.capacity * @sizeOf(u256) +
         self.code.allocationBytes();
 }
 
@@ -277,6 +324,10 @@ pub fn restoreSnapshot(self: *OpenWorld, snapshot: *const RowSnapshot) void {
         self.storage.valuePtrById(@fromBackingInt(@intCast(index))).* = row;
     self.accounts.truncate(@intCast(snapshot.accounts.len));
     self.storage.truncate(@intCast(snapshot.storage.len));
+    if (self.parents_aligned) {
+        self.account_parents.shrinkRetainingCapacity(snapshot.accounts.len);
+        self.storage_parents.shrinkRetainingCapacity(snapshot.storage.len);
+    }
 }
 
 pub const CodeEntry = struct {
@@ -331,7 +382,7 @@ fn cacheCode(self: *OpenWorld, code_hash: CodeHash, code_bytes: []const u8) ![]c
     if (std.debug.runtime_safety) {
         std.debug.assert(std.mem.eql(u8, &crypto.keccak256(code_bytes), &code_hash));
     }
-    if (std.mem.eql(u8, &code_hash, &crypto.keccak256_empty)) return &.{};
+    if (crypto.digestEql(code_hash, crypto.keccak256_empty)) return &.{};
     if (self.code.entries.get(code_hash)) |entry| return entry.slice(&self.code);
     std.debug.assert(code_bytes.len <= std.math.maxInt(u32));
 

@@ -41,6 +41,31 @@ pub const keccak256_empty = [_]u8{
     0x7b, 0xfa, 0xd8, 0x04, 0x5d, 0x85, 0xa4, 0x70,
 };
 
+/// Compare two 32-byte digests as four words. `std.mem.eql` on bytes is an
+/// out-of-line call, and digest comparisons sit on every code and pool lookup.
+pub inline fn digestEql(a: [32]u8, b: [32]u8) bool {
+    var diff: u64 = 0;
+    inline for (0..4) |i| diff |= std.mem.readInt(u64, a[i * 8 ..][0..8], .little) ^
+        std.mem.readInt(u64, b[i * 8 ..][0..8], .little);
+    return diff == 0;
+}
+
+/// Hash-map context for Keccak-256 digest keys, such as code hashes. Uses the
+/// digest's first 8 bytes as the table hash. Not collision-resistant: code is
+/// attacker-chosen, so digests can be ground offline to share low bits and pile
+/// into one probe cluster. The unseeded Wyhash of `AutoContext` is ground the
+/// same way, and every evmz state map shares this exposure; only a keyed hash
+/// with a secret seed would close it.
+pub const DigestContext = struct {
+    pub inline fn hash(_: DigestContext, key: [32]u8) u64 {
+        return std.mem.readInt(u64, key[0..8], .little);
+    }
+
+    pub inline fn eql(_: DigestContext, a: [32]u8, b: [32]u8) bool {
+        return digestEql(a, b);
+    }
+};
+
 const Provider = switch (build_options.profile) {
     .native => NativeProvider,
     .zkvm => ZkvmProvider,

@@ -96,7 +96,7 @@ pub const CodeStore = struct {
     /// Resolve a commitment once when an account row is materialized or its
     /// code changes. Execution reads use `view` and never search by hash.
     pub fn bind(self: *const CodeStore, hash: Hash) CodeRef {
-        if (std.mem.eql(u8, &hash, &crypto.keccak256_empty)) return .empty;
+        if (crypto.digestEql(hash, crypto.keccak256_empty)) return .empty;
         if (self.parentIndex(hash)) |index| return .fromIndex(index);
         if (self.introduced.getEntryId(hash)) |id|
             return .fromIndex(self.parent.items.len + @backingInt(id));
@@ -106,7 +106,7 @@ pub const CodeStore = struct {
     /// Bind only against the witness's parent code: `.empty`, a parent index,
     /// or null when the store would have to search introduced code.
     pub fn bindParent(self: *const CodeStore, hash: Hash) ?CodeRef {
-        if (std.mem.eql(u8, &hash, &crypto.keccak256_empty)) return .empty;
+        if (crypto.digestEql(hash, crypto.keccak256_empty)) return .empty;
         if (self.parentIndex(hash)) |index| return .fromIndex(index);
         return null;
     }
