@@ -27,6 +27,13 @@ Releases follow [the release policy](https://github.com/0xjojoex/evm.zig/blob/ma
   so the caller validates the header first. `validate`, `encodeAlloc`,
   `encodedLen`, and `hash` are unchanged and still reject `extra_data` longer
   than 32 bytes. Experimental.
+- `eth.ExecutionHeader.decodeShape` decodes the RLP that `encodeShapeAlloc`
+  writes: one canonical list of the 15 base fields followed by up to 8
+  optional fields, which fill the optional fields in canonical order. It
+  rejects non-canonical RLP, a 24th field, and bytes after the list, so
+  `encodeShapeAlloc` of the result reproduces the input and `shapeHash` is its
+  Keccak-256. It applies no chain rule and borrows `extra_data` from the input;
+  the caller runs `validate` or `validateShape` next. Experimental.
 
 ### Changed
 
