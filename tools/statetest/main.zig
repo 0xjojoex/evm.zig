@@ -162,6 +162,23 @@ test "observation ignores expected assertions and trace preserves root" {
     try std.testing.expectEqualStrings(plain.written(), other.written());
 }
 
+test "env chain ID accepts both key spellings" {
+    // The callee stores CHAINID, so the chain ID reaches the state root.
+    const stores_chain_id = try std.mem.replaceOwned(u8, std.testing.allocator, test_fixture, "0x602a60005500", "0x4660005500");
+    defer std.testing.allocator.free(stores_chain_id);
+    var outputs: [3]std.Io.Writer.Allocating = @splat(.init(std.testing.allocator));
+    defer for (&outputs) |*output| output.deinit();
+    for (&outputs, [_][]const u8{ "", "\"currentChainId\": \"0x2\",", "\"currentChainID\": \"0x2\"," }) |*output, key| {
+        const prefix = try std.mem.concat(std.testing.allocator, u8, &.{ key, "\"currentCoinbase\"" });
+        defer std.testing.allocator.free(prefix);
+        const changed = try std.mem.replaceOwned(u8, std.testing.allocator, stores_chain_id, "\"currentCoinbase\"", prefix);
+        defer std.testing.allocator.free(changed);
+        try execute(std.testing.allocator, changed, false, &output.writer, null);
+    }
+    try std.testing.expect(!std.mem.eql(u8, outputs[0].written(), outputs[1].written()));
+    try std.testing.expectEqualStrings(outputs[1].written(), outputs[2].written());
+}
+
 test "rejection emits unchanged root in both modes" {
     const rejected = try std.mem.replaceOwned(u8, std.testing.allocator, test_fixture, "0x186a0", "0x100");
     defer std.testing.allocator.free(rejected);

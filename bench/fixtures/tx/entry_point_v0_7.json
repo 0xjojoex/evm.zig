@@ -5,6 +5,7 @@
     },
     "env": {
       "currentBaseFee": "0xc6b2c5a",
+      "currentChainID": "0x1",
       "currentCoinbase": "0x396343362be2a4da1ce0c1c210945346fb82aa49",
       "currentGasLimit": "0x3938700",
       "currentNumber": "0x18fde0d",

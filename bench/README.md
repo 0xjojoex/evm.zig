@@ -11,7 +11,7 @@ lifecycle, and inner-loop data structures.
 | Opcode kernels | `zig build bench-kernel` | `zig build kernel` | Pure opcode loops on the null host (`small`, `edge`, `large`, `branch`) |
 | Block lifecycle | `zig build bench-block-lifecycle` | `zig build block-lifecycle` | `Executor` init, `BlockExecution` tx loop, and state persistence (`growable` vs `exact`) |
 | Transaction loop | `zig build bench-tx-loop` | `zig build tx-loop` | One complete transaction per call on a long-lived VM (`evm2-tx-loop` and `evmone-tx-loop` for peers) |
-| Long-lived fixture transactions | — | `zig build tx-fixture -- fixtures/tx/*.json` | EVM2's 31 state-test transactions, each repeated on one long-lived executor; CodSpeed tracks it in `.github/workflows/codspeed.yml` |
+| Long-lived fixture transactions | — | `zig build tx-fixture -- fixtures/tx/*.json` | EVM2's 31 benchmark transactions and 68 precompile cases, each repeated on one long-lived executor; CodSpeed tracks it in `.github/workflows/codspeed.yml` |
 | Cross-engine transaction scoreboard | `zig build bench-tx-loop-compare` | `zig build tx-loop-compare` | The transaction loop on `evmz` and `evm2` (`evmone` on request), with a gas cross-check |
 | Inner-loop microbench | `zig build bench-micro` | `zig build micro` | zBench microbenchmarks (`arithmetic`, `sdiv`, `mulmod`, `sparse-hash-map`, `overlay`) |
 | Code analysis | `zig build bench-code-analysis` | `zig build code-analysis` | Bytecode jumpdest analysis timing and morphology |
