@@ -1,9 +1,9 @@
 name: CodSpeed
 
 # Tracks evmz against its own history on the long-lived state-test fixture lane
-# (bench/src/tx_fixture.zig). CPU simulation runs on GitHub's runners and uses no
-# CodSpeed credits; walltime runs on CodSpeed's Zen 5 bare-metal runner, which
-# bills every job minute, so it only runs on main and on request.
+# (bench/src/tx_fixture.zig) in CPU simulation, on GitHub's runners. The lane also
+# reports walltime, but CodSpeed's macro runners need a GitHub organization, and
+# this repository belongs to a personal account.
 
 on:
   push:
@@ -69,41 +69,7 @@ jobs:
           working-directory: bench
           # Callgrind's memory grows with every opcode the tail-call interpreter runs:
           # one burntpix iteration peaks at 1.75 GB, and onchain-lm-v2 and snailtracer
-          # run longer. Those three long loops run only under walltime.
+          # run longer, so those three long loops are left out.
           run: >-
             ls fixtures/tx/*.json | grep -vE '/(burntpix|onchain-lm-v2|snailtracer)\.json$'
             | xargs zig-out/bin/evmz-tx-fixture
-
-  walltime:
-    name: Walltime (Zen 5)
-    if: github.event_name != 'pull_request'
-    runs-on: codspeed-macro-x64-ryzen-9950x-ubuntu-24-04
-    timeout-minutes: 30
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install Zig
-        uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.1
-
-      - name: Fetch instrument-hooks
-        run: |
-          dir="$RUNNER_TEMP/instrument-hooks"
-          git init -q "$dir"
-          git -C "$dir" fetch -q --depth 1 https://github.com/CodSpeedHQ/instrument-hooks "$INSTRUMENT_HOOKS_COMMIT"
-          git -C "$dir" checkout -q FETCH_HEAD
-
-      - name: Build
-        working-directory: bench
-        run: >-
-          zig build install-tx-fixture -Doptimize=ReleaseFast
-          -Dcodspeed-hooks="$RUNNER_TEMP/instrument-hooks"
-
-      - name: Run benchmarks
-        uses: CodSpeedHQ/action@v5
-        with:
-          mode: walltime
-          working-directory: bench
-          run: zig-out/bin/evmz-tx-fixture fixtures/tx/*.json
