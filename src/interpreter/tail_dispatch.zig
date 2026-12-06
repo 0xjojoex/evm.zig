@@ -238,8 +238,12 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
                 return (@intFromPtr(sp) - @intFromPtr(self.stack_base)) / @sizeOf(u256);
             }
 
+            /// Lowers the stack pointer by `needed` words and compares that
+            /// against the base. Measuring the depth first costs every
+            /// stack-reading opcode one more instruction on x86_64. Asserts
+            /// that `needed` words fit below the address of `sp`.
             inline fn hasStack(self: *const Context, sp: [*]u256, needed: usize) bool {
-                return (@intFromPtr(sp) - @intFromPtr(self.stack_base)) >= needed * @sizeOf(u256);
+                return @intFromPtr(sp) - needed * @sizeOf(u256) >= @intFromPtr(self.stack_base);
             }
 
             inline fn stackSlice(self: *const Context, sp: [*]u256) []const u256 {
