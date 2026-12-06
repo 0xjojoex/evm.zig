@@ -34,6 +34,11 @@ Releases follow [the release policy](https://github.com/0xjojoex/evm.zig/blob/ma
   `encodeShapeAlloc` of the result reproduces the input and `shapeHash` is its
   Keccak-256. It applies no chain rule and borrows `extra_data` from the input;
   the caller runs `validate` or `validateShape` next. Experimental.
+- `eth.block_rules.nextBaseFeeWith` derives a child base fee with EIP-1559's
+  formula and rounding under an `eth.block_rules.BaseFeeParams` elasticity and
+  denominator, for chains that tune them. It returns `null` when either is
+  zero. `nextBaseFee` now calls it with `BaseFeeParams.ethereum` and returns
+  the same results as before. Experimental.
 
 ### Changed
 

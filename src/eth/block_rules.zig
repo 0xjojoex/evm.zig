@@ -89,8 +89,6 @@ pub fn parentHeaderStatus(comptime revision: Revision, input: anytype) ?Status {
 
 const gas_limit_adjustment_factor: u64 = 1024;
 const gas_limit_minimum: u64 = 5000;
-const elasticity_multiplier: u64 = 2;
-const base_fee_max_change_denominator: u256 = 8;
 
 fn gasLimitValid(gas_limit: u64, parent_gas_limit: u64) bool {
     if (gas_limit < gas_limit_minimum) return false;
@@ -104,9 +102,34 @@ fn expectedBaseFee(parent: ParentHeaderContext) ?u256 {
     return nextBaseFee(parent.gas_limit, parent.gas_used, parent.base_fee_per_gas);
 }
 
+/// The two EIP-1559 base fee parameters: the gas target is the gas limit
+/// divided by `elasticity`, and the fee moves by at most `1 / denominator` of
+/// itself per block.
+pub const BaseFeeParams = struct {
+    elasticity: u64,
+    denominator: u64,
+
+    /// Ethereum's values since London.
+    pub const ethereum: BaseFeeParams = .{ .elasticity = 2, .denominator = 8 };
+};
+
 /// Derive a post-London child base fee from the parent header gas fields.
 pub fn nextBaseFee(parent_gas_limit: u64, parent_gas_used: u64, parent_base_fee: u256) ?u256 {
-    const target = parent_gas_limit / elasticity_multiplier;
+    return nextBaseFeeWith(.ethereum, parent_gas_limit, parent_gas_used, parent_base_fee);
+}
+
+/// Derive a child base fee with EIP-1559's formula and rounding under
+/// `params`: a fee that rises moves by at least 1, and one that falls never
+/// goes below zero. Returns null when `params.elasticity` or
+/// `params.denominator` is zero, when the gas target is zero, or on overflow.
+pub fn nextBaseFeeWith(
+    params: BaseFeeParams,
+    parent_gas_limit: u64,
+    parent_gas_used: u64,
+    parent_base_fee: u256,
+) ?u256 {
+    if (params.elasticity == 0 or params.denominator == 0) return null;
+    const target = parent_gas_limit / params.elasticity;
     if (target == 0) return null;
     if (parent_gas_used == target) return parent_base_fee;
 
@@ -116,7 +139,7 @@ pub fn nextBaseFee(parent_gas_limit: u64, parent_gas_used: u64, parent_base_fee:
         target - parent_gas_used;
     const fee_delta_product = uint256.checkedMul(parent_base_fee, @as(u256, gas_delta)) orelse return null;
     const target_fee_delta = @divFloor(fee_delta_product, @as(u256, target));
-    var base_fee_delta = @divFloor(target_fee_delta, base_fee_max_change_denominator);
+    var base_fee_delta = @divFloor(target_fee_delta, @as(u256, params.denominator));
 
     if (parent_gas_used > target) {
         base_fee_delta = @max(base_fee_delta, 1);
@@ -314,4 +337,22 @@ test "BlockSTF derives EIP-1559 base fee from parent usage" {
     var below_target = parent;
     below_target.gas_used = 0;
     try std.testing.expectEqual(@as(u256, 875_000_000), expectedBaseFee(below_target).?);
+}
+
+test "nextBaseFeeWith applies custom elasticity and denominator" {
+    const params: BaseFeeParams = .{ .elasticity = 3, .denominator = 50 };
+    const limit = 30_000_000; // target 10M
+    // 25M used raises by 1e9 * 15M / 10M / 50; 4M used lowers by 1e9 * 6M / 10M / 50.
+    try std.testing.expectEqual(1_030_000_000, nextBaseFeeWith(params, limit, 25_000_000, 1e9).?);
+    try std.testing.expectEqual(988_000_000, nextBaseFeeWith(params, limit, 4_000_000, 1e9).?);
+    // A rise moves by at least 1; a fall may round to no change, or down to 0.
+    try std.testing.expectEqual(11, nextBaseFeeWith(params, limit, 10_000_001, 10).?);
+    try std.testing.expectEqual(10, nextBaseFeeWith(params, limit, 9_999_999, 10).?);
+    const full_step: BaseFeeParams = .{ .elasticity = 3, .denominator = 1 };
+    try std.testing.expectEqual(0, nextBaseFeeWith(full_step, limit, 0, 10).?);
+
+    const no_elasticity: BaseFeeParams = .{ .elasticity = 0, .denominator = 8 };
+    const no_denominator: BaseFeeParams = .{ .elasticity = 2, .denominator = 0 };
+    try std.testing.expectEqual(null, nextBaseFeeWith(no_elasticity, limit, 0, 10));
+    try std.testing.expectEqual(null, nextBaseFeeWith(no_denominator, limit, 0, 10));
 }
