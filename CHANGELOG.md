@@ -14,6 +14,12 @@ Releases follow [the release policy](https://github.com/0xjojoex/evm.zig/blob/ma
 
 ### Added
 
+- `crypto.bls.SecretKey`: BLS signing over blst for tests, simulators, and
+  devnets that play validators: `fromSeed` (IETF `KeyGen`, as EIP-2333's
+  master key), `publicKey`, `add` (so one `sign` with a committee's summed
+  key gives its aggregate signature), `sign`, and `zero`; `format` prints it
+  redacted. Native profile only. Experimental, with no compatibility promise;
+  verification does not use it.
 - A native-contract type may declare `pub fn warm(Address) bool`. An active
   address for which it returns `false` uses the transaction access list like
   any account: cold on first touch, warm afterwards, and journaled across

@@ -10,6 +10,7 @@
 //! (a sync committee signs every slot of a period) decompress each key once.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const c = @import("precompile_c");
 
 /// The ciphersuite of every consensus-layer signature.
@@ -79,16 +80,84 @@ pub fn verify(key: *const PublicKey, message: []const u8, signature: *const [96]
     ) == c.BLST_SUCCESS;
 }
 
+/// A signing key, for tests, simulators, and devnets that play validators
+/// against the verification above. Experimental, with no compatibility
+/// promise; nothing on a node's verification path uses it.
+///
+/// A key is a scalar mod r held by value: every copy is another copy of the
+/// secret. `format` (`{f}`) prints it redacted, but `{any}` and serializers
+/// that walk fields, here or in an enclosing struct, print the scalar. `zero`
+/// wipes one copy and leaves the rest to the caller.
+pub const SecretKey = struct {
+    /// Little-endian, nonzero, below r.
+    scalar: c.blst_scalar,
+
+    /// `KeyGen` with empty `key_info` (draft-irtf-cfrg-bls-signature-04, the
+    /// same derivation as EIP-2333's `derive_master_SK`). Asserts `ikm` is at
+    /// least 32 bytes, below which blst returns the zero key; hash a shorter
+    /// seed to 32 bytes first.
+    pub fn fromSeed(ikm: []const u8) SecretKey {
+        assert(ikm.len >= 32);
+        var key: SecretKey = undefined;
+        c.blst_keygen(&key.scalar, ikm.ptr, ikm.len, null, 0);
+        return key;
+    }
+
+    pub fn publicKey(key: *const SecretKey) PublicKey {
+        var point: c.blst_p1 = undefined;
+        c.blst_sk_to_pk_in_g1(&point, &key.scalar);
+        var public: PublicKey = undefined;
+        c.blst_p1_to_affine(&public.point, &point);
+        return public;
+    }
+
+    /// The sum mod r. A sum signs for the sum of its parts' public keys, so
+    /// one `sign` with the summed key of a committee's signers gives their
+    /// aggregate signature. Asserts the sum is not zero.
+    pub fn add(a: *const SecretKey, b: *const SecretKey) SecretKey {
+        var sum: SecretKey = undefined;
+        const nonzero = c.blst_sk_add_n_check(&sum.scalar, &a.scalar, &b.scalar);
+        assert(nonzero);
+        return sum;
+    }
+
+    /// `CoreSign` with the proof-of-possession ciphersuite: the compressed
+    /// signature `verify` accepts for `message` under `publicKey`.
+    pub fn sign(key: *const SecretKey, message: []const u8) [96]u8 {
+        var hash: c.blst_p2 = undefined;
+        c.blst_hash_to_g2(&hash, message.ptr, message.len, dst, dst.len, null, 0);
+        var signature: c.blst_p2 = undefined;
+        c.blst_sign_pk_in_g1(&signature, &hash, &key.scalar);
+        var out: [96]u8 = undefined;
+        c.blst_p2_compress(&out, &signature);
+        return out;
+    }
+
+    /// Overwrites this copy of the key; it is no longer a valid key.
+    pub fn zero(key: *SecretKey) void {
+        std.crypto.secureZero(u8, &key.scalar.b);
+    }
+
+    pub fn format(_: SecretKey, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.writeAll("bls.SecretKey(redacted)");
+    }
+};
+
 const testing = std.testing;
 
-const Vectors = std.json.ArrayHashMap(struct {
-    input: std.json.Value,
-    output: ?bool,
-});
+fn Vectors(comptime Output: type) type {
+    return std.json.ArrayHashMap(struct {
+        input: std.json.Value,
+        output: ?Output,
+    });
+}
 
-fn parseVectors(comptime name: []const u8) !std.json.Parsed(Vectors) {
+fn parseVectors(
+    comptime Output: type,
+    comptime name: []const u8,
+) !std.json.Parsed(Vectors(Output)) {
     const json = @embedFile("../test/fixtures/bls/" ++ name ++ ".json");
-    return std.json.parseFromSlice(Vectors, testing.allocator, json, .{});
+    return std.json.parseFromSlice(Vectors(Output), testing.allocator, json, .{});
 }
 
 /// Hex with or without `0x`, of exactly `N` bytes; null for any other length.
@@ -112,7 +181,7 @@ fn hexAlloc(value: std.json.Value) ![]u8 {
 // consensus specs' BLS tests, one JSON object per directory.
 
 test "fromCompressed is deserialization plus KeyValidate" {
-    var parsed = try parseVectors("deserialization_G1");
+    var parsed = try parseVectors(bool, "deserialization_G1");
     defer parsed.deinit();
     for (parsed.value.map.keys(), parsed.value.map.values()) |name, case| {
         // The infinity encoding deserializes, but KeyValidate refuses the point.
@@ -136,7 +205,7 @@ test "fromCompressed is deserialization plus KeyValidate" {
 }
 
 test "verify matches the consensus spec vectors" {
-    var parsed = try parseVectors("verify");
+    var parsed = try parseVectors(bool, "verify");
     defer parsed.deinit();
     for (parsed.value.map.keys(), parsed.value.map.values()) |name, case| {
         const input = case.input.object;
@@ -171,7 +240,7 @@ fn fastAggregateVerify(
 }
 
 test "Aggregate and verify make FastAggregateVerify" {
-    var parsed = try parseVectors("fast_aggregate_verify");
+    var parsed = try parseVectors(bool, "fast_aggregate_verify");
     defer parsed.deinit();
     for (parsed.value.map.keys(), parsed.value.map.values()) |name, case| {
         const input = case.input.object;
@@ -189,7 +258,7 @@ test "Aggregate and verify make FastAggregateVerify" {
 }
 
 test "keys that cancel sum to no key" {
-    var parsed = try parseVectors("verify");
+    var parsed = try parseVectors(bool, "verify");
     defer parsed.deinit();
     const case = parsed.value.map.get("verify_valid_case_195246ee3bd3b6ec").?;
     var bytes = hexBytes(48, case.input.object.get("pubkey").?).?;
@@ -204,4 +273,75 @@ test "keys that cancel sum to no key" {
     try testing.expect(aggregate.finish() != null);
     aggregate.add(&negated);
     try testing.expectEqual(@as(?PublicKey, null), aggregate.finish());
+}
+
+test "sign matches the consensus spec vectors" {
+    var parsed = try parseVectors([]const u8, "sign");
+    defer parsed.deinit();
+    for (parsed.value.map.keys(), parsed.value.map.values()) |name, case| {
+        const input = case.input.object;
+        const message = try hexAlloc(input.get("message").?);
+        defer testing.allocator.free(message);
+        const privkey = hexBytes(32, input.get("privkey").?).?;
+        var key: SecretKey = undefined;
+        c.blst_scalar_from_bendian(&key.scalar, &privkey);
+        // The zero key is the one the vectors refuse; `SecretKey` never holds it.
+        const expected = case.output orelse {
+            try testing.expect(!c.blst_sk_check(&key.scalar));
+            continue;
+        };
+        const signature = key.sign(message);
+        testing.expectEqualSlices(u8, &hexBytes(96, .{ .string = expected }).?, &signature) catch |err| {
+            std.debug.print("vector {s}\n", .{name});
+            return err;
+        };
+        try testing.expect(verify(&key.publicKey(), message, &signature));
+    }
+    try testing.expectEqual(@as(usize, 10), parsed.value.map.count());
+}
+
+test "fromSeed is EIP-2333 derive_master_SK" {
+    // EIP-2333 test case 0.
+    var seed: [64]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&seed, "c55257c360c07c72029aebc1b53c05ed0362ada38ead3e3e9efa3708e534955" ++
+        "31f09a6987599d18264c1e1c92f2cf141630c7a3c4ab7c81b2f001698e7463b04");
+    var key = SecretKey.fromSeed(&seed);
+    defer key.zero();
+    var expected: [32]u8 = undefined;
+    std.mem.writeInt(u256, &expected, 6083874454709270928345386274498605044986640685124978867557563392430687146096, .big);
+    var actual: [32]u8 = undefined;
+    c.blst_bendian_from_scalar(&actual, &key.scalar);
+    try testing.expectEqualSlices(u8, &expected, &actual);
+}
+
+test "one signature with summed keys verifies against the aggregate" {
+    const message = "sync committee signing root";
+    var keys: [5]SecretKey = undefined;
+    for (&keys, 0..) |*key, i| key.* = .fromSeed(&@as([32]u8, @splat(@intCast(i + 1))));
+    defer for (&keys) |*key| key.zero();
+
+    // Signers 0, 2, 3: the sum of their keys against the sum of their public keys.
+    var sum = keys[0].add(&keys[2]).add(&keys[3]);
+    defer sum.zero();
+    var aggregate: Aggregate = .empty;
+    for ([_]usize{ 0, 2, 3 }) |i| aggregate.add(&keys[i].publicKey());
+    const public = aggregate.finish().?;
+    try testing.expectEqualSlices(u8, &sum.publicKey().toCompressed(), &public.toCompressed());
+
+    const signature = sum.sign(message);
+    try testing.expect(verify(&public, message, &signature));
+    try testing.expect(!verify(&public, "another root", &signature));
+    // A signer missing from the aggregate breaks it.
+    var partial: Aggregate = .empty;
+    for ([_]usize{ 0, 2 }) |i| partial.add(&keys[i].publicKey());
+    try testing.expect(!verify(&partial.finish().?, message, &signature));
+}
+
+test "a secret key formats redacted and zeroes" {
+    var key: SecretKey = .fromSeed(&@as([32]u8, @splat(7)));
+    var buffer: [64]u8 = undefined;
+    const text = try std.fmt.bufPrint(&buffer, "{f}", .{key});
+    try testing.expectEqualStrings("bls.SecretKey(redacted)", text);
+    key.zero();
+    try testing.expectEqualSlices(u8, &@as([32]u8, @splat(0)), &key.scalar.b);
 }
