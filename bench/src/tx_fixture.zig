@@ -1,8 +1,10 @@
 //! Long-lived transaction benchmark over state-test fixtures, by default EVM2's
 //! benchmark set in `fixtures/tx`.
 //!
-//! Each fixture first runs once on a fresh host and must reach its post-state
-//! root. It then runs repeatedly on one long-lived executor: block init, the
+//! A fixture file holds one or more state tests, each one transaction on one
+//! fork, and each test is a benchmark named by its key. A test first runs once
+//! on a fresh host and must reach its post-state root. It then runs
+//! repeatedly on one long-lived executor: block init, the
 //! transaction, finish, and `discardAccepted`, so code and prepared code stay
 //! warm across iterations while rows reload from the pre-state. Only that loop
 //! is measured, in batches, so no clock read lands inside an iteration.
@@ -11,7 +13,7 @@
 //! through instrument-hooks: CPU simulation measures one fixed batch of warm
 //! iterations, sized by gas, and walltime writes its rounds to
 //! `$CODSPEED_PROFILE_FOLDER/results`. Otherwise
-//! each fixture prints `name,fork,gas,iters,min_ns,median_ns,max_ns`, from
+//! each test prints `name,fork,gas,iters,min_ns,median_ns,max_ns`, from
 //! per-iteration means of each round.
 const std = @import("std");
 const evmz = @import("evmz");
@@ -84,34 +86,34 @@ fn runFixture(
 ) !void {
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(64 * 1024 * 1024));
     const value = try std.json.parseFromSliceLeaky(std.json.Value, allocator, bytes, .{ .parse_numbers = false });
-    const root = fixture.asObject(value) orelse return error.MalformedFixture;
-    if (root.count() != 1) return error.ExpectedSingleTest;
-    const document = fixture.asObject(root.values()[0]) orelse return error.MalformedFixture;
-    const forks = fixture.asObject(document.get("post") orelse return error.MalformedFixture) orelse
-        return error.MalformedFixture;
-    if (forks.count() != 1) return error.ExpectedSingleFork;
-    const vectors = fixture.asArray(forks.values()[0]) orelse return error.MalformedFixture;
-    if (vectors.items.len != 1) return error.ExpectedSingleVector;
-    const post = fixture.asObject(vectors.items[0]) orelse return error.MalformedFixture;
-    const fork_name = forks.keys()[0];
-    const expected_root = try fixture.parseBytesFromValue(allocator, post.get("hash") orelse
-        return error.MalformedFixture);
+    const tests = fixture.asObject(value) orelse return error.MalformedFixture;
+    for (tests.keys(), tests.values()) |name, test_value| {
+        const document = fixture.asObject(test_value) orelse return error.MalformedFixture;
+        const forks = fixture.asObject(document.get("post") orelse return error.MalformedFixture) orelse
+            return error.MalformedFixture;
+        if (forks.count() != 1) return error.ExpectedSingleFork;
+        const vectors = fixture.asArray(forks.values()[0]) orelse return error.MalformedFixture;
+        if (vectors.items.len != 1) return error.ExpectedSingleVector;
+        const post = fixture.asObject(vectors.items[0]) orelse return error.MalformedFixture;
+        const fork_name = forks.keys()[0];
+        const expected_root = try fixture.parseBytesFromValue(allocator, post.get("hash") orelse
+            return error.MalformedFixture);
 
-    const name = std.fs.path.stem(path);
-    const case: Case = .{
-        .name = name,
-        .uri = try std.fmt.allocPrintSentinel(allocator, "{s}{s}", .{ uri_prefix, name }, 0),
-        .fork = fork_name,
-        .expected_root = expected_root,
-        .rounds = rounds,
-    };
-    // Only the forks the vendored fixtures use: every fork compiles another engine.
-    switch (fixture.parseStateFork(fork_name) orelse return error.UnsupportedFork) {
-        inline .cancun, .osaka => |revision| {
-            const vector = try statetest.parseVector(revision, allocator, &document, &post, fork_name);
-            try Bench(revision).run(io, allocator, vector, case, mode, hooks, results);
-        },
-        else => return error.UnsupportedFork,
+        const case: Case = .{
+            .name = name,
+            .uri = try std.fmt.allocPrintSentinel(allocator, "{s}{s}", .{ uri_prefix, name }, 0),
+            .fork = fork_name,
+            .expected_root = expected_root,
+            .rounds = rounds,
+        };
+        // Only the forks the vendored fixtures use: every fork compiles another engine.
+        switch (fixture.parseStateFork(fork_name) orelse return error.UnsupportedFork) {
+            inline .istanbul, .berlin, .cancun, .prague, .osaka => |revision| {
+                const vector = try statetest.parseVector(revision, allocator, &document, &post, fork_name);
+                try Bench(revision).run(io, allocator, vector, case, mode, hooks, results);
+            },
+            else => return error.UnsupportedFork,
+        }
     }
 }
 
