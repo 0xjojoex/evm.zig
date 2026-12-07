@@ -160,6 +160,18 @@ pub const ethereum_chain = struct {
 /// - `blobGasUsed(*const Transaction) !u64`, or a plain `u64`;
 /// - `encodeReceipt(allocator, *const Transaction, *const Output, receipt,
 ///   *const [256]u8 logs bloom) ![]u8`.
+///
+/// A chain whose blocks settle at their end, such as BSC's Parlia, declares
+/// `deferred(*const Transaction, Env) bool` and `finalize(context) !void`.
+/// Deferred transactions skip the block-gas precheck and the in-order fold;
+/// after every other payload transaction, and before withdrawals and the
+/// spec's end-of-block system calls, `finalize` runs them in body order with
+/// `context.transactNext()`, inspecting each with `context.next()`, and may
+/// edit state between them (`balance`, `nonce`, `addBalance`,
+/// `subtractBalance`, `setCode`). It returns `error.ChainRuleViolation` for a
+/// block that breaks the chain's rules and propagates `error.BlockTerminated`.
+/// Each must run exactly once. Such a chain binds validation only.
+///
 /// `eth.block_stf.Bind` runs a chain VM like any other; the chain's rules stay
 /// in `Chain`.
 pub fn VmWithChain(

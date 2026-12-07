@@ -39,6 +39,15 @@ Releases follow [the release policy](https://github.com/0xjojoex/evm.zig/blob/ma
   `eth.block_stf.DecodedFor(Transaction)`, so the chain's transactions and
   receipts reach the transactions root, receipts root, state root, and gas
   used without any chain rule in evmz. Experimental.
+- A chain may settle its blocks at their end: `Chain.deferred(tx, env)`
+  holds transactions back from the payload fold and its block-gas precheck,
+  and `Chain.finalize(context)` runs them in body order through the same fold,
+  between state edits such as a balance move or a system contract upgrade,
+  before withdrawals and the spec's end-of-block system calls. A system call
+  needs no new primitive: the chain's transition opens the transaction and
+  runs the call with `beginExecution` and `runPayload`. `eth.block_stf.Status`
+  gains `chain_rule_violation` and `deferred_transaction_unconsumed`.
+  Experimental.
 - `crypto.bls.SecretKey`: BLS signing over blst for tests, simulators, and
   devnets that play validators: `fromSeed` (IETF `KeyGen`, as EIP-2333's
   master key), `publicKey`, `add` (so one `sign` with a committee's summed

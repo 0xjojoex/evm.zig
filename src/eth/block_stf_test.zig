@@ -872,6 +872,271 @@ test "BlockSTF folds a chain's own transaction type with its receipts" {
     try std.testing.expectEqual(@as(?usize, 0), rejected.tx_index);
 }
 
+test "BlockSTF runs a chain's finalize with deferred system transactions" {
+    // A Parlia-shaped chain on Ethereum's transaction type: tips accrue to a
+    // system address; at finalize the chain upgrades a contract's code, moves
+    // the system address's balance to the coinbase, and runs the body's
+    // trailing system transaction, a zero-price call from the coinbase that
+    // must match the deposit it expects, as a bare call with no gas purchase.
+    const Parlia = struct {
+        const system_address = address.addr(0xfffe);
+        const validator_contract = address.addr(0x1000);
+        /// CALLVALUE PUSH1 0 SSTORE STOP: the upgraded deposit handler.
+        const upgraded_code = [_]u8{ 0x34, 0x60, 0x00, 0x55, 0x00 };
+        const system_gas: u64 = std.math.maxInt(u64) / 2;
+
+        fn isSystem(tx: *const transaction.Transaction, env: vm.Env) bool {
+            const to = tx.to orelse return false;
+            return to.eql(validator_contract) and tx.gas_price == 0 and tx.sender.eql(env.coinbase);
+        }
+
+        pub fn deferred(tx: *const transaction.Transaction, env: vm.Env) bool {
+            return isSystem(tx, env);
+        }
+
+        pub fn Transition(comptime Engine: type, comptime Ethereum: type) type {
+            return struct {
+                const Context = Engine.Context(Ethereum.Input);
+                const Outcome = transaction.TransitionOutcomeType(
+                    vm.TxExecutionResult,
+                    transaction.validation.ValidationError,
+                );
+
+                pub fn transact(
+                    context: *Context,
+                    tx: transaction.Transaction,
+                ) vm.TransactError!Outcome {
+                    const env = context.input().env;
+                    if (isSystem(&tx, env)) return systemCall(context, tx, env);
+                    const executable = switch (try Ethereum.prepare(context, tx)) {
+                        .rejected => |reason| return .{ .rejected = reason },
+                        .executable => |value| value,
+                    };
+                    var routed = executable;
+                    routed.settlement.fee_recipient = system_address;
+                    return Ethereum.transactPrepared(context, routed);
+                }
+
+                /// A bare call: no intrinsic gas, purchase, or refund; the
+                /// nonce rises after the call; the receipt always succeeds.
+                fn systemCall(
+                    context: *Context,
+                    tx: transaction.Transaction,
+                    env: vm.Env,
+                ) vm.TransactError!Outcome {
+                    try context.beginTransaction();
+                    try context.runPrelude();
+                    const request = transaction.executionRequest(
+                        env.executionContext(.{ .origin = tx.sender }),
+                        .{ .call = .{
+                            .sender = tx.sender,
+                            .recipient = tx.to.?,
+                            .value = tx.value,
+                        } },
+                        .legacy(system_gas),
+                    );
+                    const nonce = if (try context.accountSummary(tx.sender)) |account|
+                        account.nonce
+                    else
+                        0;
+                    try context.beginExecution(request, .{});
+                    const outcome = try context.runPayload(request);
+                    if (outcome.result.outcome.status == .success) try context.finalizeExecution();
+                    try context.setNonce(tx.sender, nonce + 1);
+                    const left: u64 = @intCast(@max(outcome.result.gas_left, 0));
+                    const used = system_gas - left;
+                    return .{ .completed = .{
+                        .status = .success,
+                        .gas = .{ .spent = used, .used = used, .block = .legacy(used) },
+                    } };
+                }
+            };
+        }
+
+        pub fn finalize(context: anytype) !void {
+            const env = context.env();
+            try context.setCode(validator_contract, &upgraded_code);
+            const incoming = try context.balance(system_address);
+            if (incoming == 0) return;
+            if (!try context.subtractBalance(system_address, incoming)) unreachable;
+            try context.addBalance(env.coinbase, incoming);
+            const expected_nonce = try context.nonce(env.coinbase);
+            const received = context.next() orelse return error.ChainRuleViolation;
+            if (received.tx.value != incoming or received.tx.nonce != expected_nonce)
+                return error.ChainRuleViolation;
+            try context.transactNext();
+        }
+    };
+    // Pinned to `.stable`: the expected roots are Osaka's one-dimensional fee
+    // arithmetic; Amsterdam's state-gas settlement charges a different
+    // `gas_used`, so `.latest` would need different expectations, not a skip.
+    if (!t.forkEnabled(.stable)) return error.SkipZigTest;
+    const Stf = block_stf.Bind(.stable, vm.VmWithChain(eth_spec.stable, .{}, Parlia));
+    const Ethereum = t.BlockStf(.stable).?;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+
+    const sender = address.addr(0x1100);
+    const recipient = address.addr(0x2200);
+    const coinbase = address.addr(0xc0b0);
+    const sender_balance: u256 = 1_000_000_000;
+    const value: u256 = 1_000;
+    const base_fee: u256 = 7;
+    const gas_price: u256 = 10;
+    const sender_key = trie.hashedAddressKey(sender);
+    const state_node = try testLeafNode(
+        scratch,
+        &sender_key,
+        try trie.accountValueFrom(scratch, .{ .balance = sender_balance }),
+    );
+    const pre_state_root = crypto.keccak256(state_node);
+    const nodes = [_][]const u8{state_node};
+    const env: vm.Env = .{ .gas_limit = 1_000_000, .base_fee = base_fee, .coinbase = coinbase };
+    const transfer: transaction.Transaction = .{
+        .kind = .legacy,
+        .sender = sender,
+        .to = recipient,
+        .value = value,
+        .gas_limit = 100_000,
+        .gas_price = gas_price,
+    };
+
+    // The transfer's gas and tip, from a plain Ethereum block of it alone.
+    const plain_body = [_]TransactionInput{.{ .tx = transfer, .encoded = "transfer" }};
+    const plain = try Ethereum.applyAssumeDecoded(scratch, .{
+        .env = env,
+        .state_backend = try Backend.fromWitness(scratch, pre_state_root, &nodes, &.{}),
+        .transactions = &plain_body,
+        .root_checks = testRootChecks(
+            trie.empty_root_hash,
+            trie.empty_root_hash,
+            @as([32]u8, @splat(0xff)),
+        ),
+    });
+    const transfer_gas = plain.gas_used;
+    const tip = @as(u256, transfer_gas) * (gas_price - base_fee);
+    try std.testing.expect(tip > 0);
+
+    const system_tx: transaction.Transaction = .{
+        .kind = .legacy,
+        .sender = coinbase,
+        .to = Parlia.validator_contract,
+        .value = tip,
+        .nonce = 0,
+        .gas_limit = Parlia.system_gas,
+        .gas_price = 0,
+    };
+    const body = [_]TransactionInput{
+        .{ .tx = transfer, .encoded = "transfer" },
+        .{ .tx = system_tx, .encoded = "deposit" },
+    };
+    const transactions_root = try trie.transactionRoot(scratch, &.{ "transfer", "deposit" });
+
+    const first = try Stf.applyAssumeDecoded(scratch, .{
+        .env = env,
+        .state_backend = try Backend.fromWitness(scratch, pre_state_root, &nodes, &.{}),
+        .transactions = &body,
+        .root_checks = testRootChecks(
+            trie.empty_root_hash,
+            transactions_root,
+            @as([32]u8, @splat(0xff)),
+        ),
+    });
+    // The system transaction's `MaxUint64 / 2` limit skipped the block-gas
+    // precheck, and its run added gas after the transfer's.
+    try std.testing.expectEqual(Status.state_root_mismatch, first.status);
+    try std.testing.expect(first.gas_used > transfer_gas);
+
+    // Ordering: the code upgrade precedes the deposit, so the upgraded code
+    // stores the deposited tip; the system address ends empty and is gone.
+    const slot_key = trie.hashedStorageKey(0);
+    const slot_pairs = [_]trie.Pair{.{
+        .key = &slot_key,
+        .value = try trie.storageValue(scratch, tip),
+    }};
+    const recipient_key = trie.hashedAddressKey(recipient);
+    const coinbase_key = trie.hashedAddressKey(coinbase);
+    const validator_key = trie.hashedAddressKey(Parlia.validator_contract);
+    const post_pairs = [_]trie.Pair{
+        .{
+            .key = &sender_key,
+            .value = try trie.accountValueFrom(scratch, .{
+                .nonce = 1,
+                .balance = sender_balance - @as(u256, transfer_gas) * gas_price - value,
+            }),
+        },
+        .{
+            .key = &recipient_key,
+            .value = try trie.accountValueFrom(scratch, .{ .balance = value }),
+        },
+        .{
+            .key = &coinbase_key,
+            .value = try trie.accountValueFrom(scratch, .{ .nonce = 1 }),
+        },
+        .{
+            .key = &validator_key,
+            .value = try trie.accountValueFrom(scratch, .{
+                .balance = tip,
+                .storage_root = try trie.root(scratch, &slot_pairs),
+                .code_hash = crypto.keccak256(&Parlia.upgraded_code),
+            }),
+        },
+    };
+    const expected_state_root = try trie.root(scratch, &post_pairs);
+    try std.testing.expectEqualSlices(u8, &expected_state_root, &first.state_root);
+
+    // Receipts in body order; the system receipt succeeds and its gas follows
+    // the transfer's.
+    const receipts = [_][]const u8{
+        try encodeReceipt(scratch, .legacy, .{
+            .status = .success,
+            .cumulative_gas_used = transfer_gas,
+        }),
+        try encodeReceipt(scratch, .legacy, .{
+            .status = .success,
+            .cumulative_gas_used = first.gas_used,
+        }),
+    };
+    const expected_receipts_root = try trie.receiptRoot(scratch, &receipts);
+    const valid_claims = testRootChecks(
+        expected_state_root,
+        transactions_root,
+        expected_receipts_root,
+    );
+    const valid = try Stf.applyAssumeDecoded(scratch, .{
+        .env = env,
+        .state_backend = try Backend.fromWitness(scratch, pre_state_root, &nodes, &.{}),
+        .transactions = &body,
+        .root_checks = valid_claims,
+        .header_claims = .{ .gas_used = first.gas_used },
+    });
+    try std.testing.expectEqual(Status.valid, valid.status);
+
+    // A deposit that differs from the expected one breaks the chain's rule.
+    var wrong_value = body;
+    wrong_value[1].tx.value = tip + 1;
+    const violated = try Stf.applyAssumeDecoded(scratch, .{
+        .env = env,
+        .state_backend = try Backend.fromWitness(scratch, pre_state_root, &nodes, &.{}),
+        .transactions = &wrong_value,
+        .root_checks = valid_claims,
+    });
+    try std.testing.expectEqual(Status.chain_rule_violation, violated.status);
+
+    // A system transaction the chain never runs leaves the block invalid.
+    const extra = [_]TransactionInput{ body[0], body[1], .{ .tx = system_tx, .encoded = "extra" } };
+    const unconsumed = try Stf.applyAssumeDecoded(scratch, .{
+        .env = env,
+        .state_backend = try Backend.fromWitness(scratch, pre_state_root, &nodes, &.{}),
+        .transactions = &extra,
+        .root_checks = valid_claims,
+    });
+    try std.testing.expectEqual(Status.deferred_transaction_unconsumed, unconsumed.status);
+    try std.testing.expectEqual(@as(?usize, 2), unconsumed.tx_index);
+}
+
 test "BlockSTF reports root mismatches and invalid witness" {
     const StfLatest = t.BlockStf(.latest).?;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
