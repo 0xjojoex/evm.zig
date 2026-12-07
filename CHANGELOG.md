@@ -56,6 +56,9 @@ Releases follow [the release policy](https://github.com/0xjojoex/evm.zig/blob/ma
 - `crypto.digestEql` compares two 32-byte digests, and `crypto.DigestContext`
   is a hash-map context for digest keys that uses a digest's first 8 bytes as
   its hash.
+- `InMemoryPreparedPool.getOrPrepareAssumeHashed` is `getOrPrepare` for bytes
+  the caller already authenticated: safe builds assert that they hash to the
+  key, and other builds skip the hash.
 
 ### Changed
 
@@ -68,6 +71,15 @@ Releases follow [the release policy](https://github.com/0xjojoex/evm.zig/blob/ma
   Neoverse-V2. An explicit `.xkcp` or `.std` is always honored; `.xkcp` now
   fails the build on an architecture without an XKCP build instead of
   silently falling back to `std`. `profile = .zkvm` still ignores the option.
+- `PreparedCodeBackend.admit` and `admitIndexed` receive bytes that already
+  hash to `code_hash`, because the executor passes a `state.CodeView` the
+  state layer authenticated, so `eth.BlockPreparedCode` and the executor's
+  pool no longer hash code again on admission. Safe builds assert the hash;
+  in other builds, a reader that sets `loadCodeValidatesHash` but serves other
+  bytes leaves the wrong prepared code cached under that hash. `Reader.loadCode`
+  now asserts the hash in safe builds when the flag is set.
+- `MemoryStore.reader()` sets `loadCodeValidatesHash`: the store checks code
+  against its hash when it is stored, so loading it no longer hashes it again.
 
 ### Fixed
 

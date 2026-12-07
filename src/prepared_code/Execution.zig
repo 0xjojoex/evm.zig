@@ -64,6 +64,8 @@ pub fn deinit(self: *Execution) void {
 }
 
 /// Resolve one canonical code view to an immutable execution-ready artifact.
+/// `raw_code` must hash to `code_hash`, as a `state.CodeView`'s bytes do; the
+/// backend admits it without hashing again (`Backend.VTable.admit`).
 ///
 /// Backend failures and admission refusal fall back to transient preparation;
 /// `CodeHashMismatch` remains a correctness error. Every successful resolution

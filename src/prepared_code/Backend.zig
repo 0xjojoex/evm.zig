@@ -27,7 +27,9 @@ pub const VTable = struct {
     /// been admitted.
     lookup: *const fn (ptr: *anyopaque, code_hash: [32]u8) anyerror!?Bytecode.View,
     /// Prepare and retain `raw_code`, returning the artifact, or `null` when
-    /// backend policy declines it.
+    /// backend policy declines it. The caller asserts that `raw_code` hashes to
+    /// `code_hash`: the executor passes a `state.CodeView`, whose bytes the state
+    /// layer authenticated, so implementations need not hash them again.
     admit: *const fn (ptr: *anyopaque, code_hash: [32]u8, raw_code: []const u8) anyerror!?Bytecode.View,
     /// Indexed twin of `lookup`. `index` is the caller's block-stable dense
     /// code index (`state.CodeRef`), allowing direct lookup. Admission may
@@ -36,7 +38,8 @@ pub const VTable = struct {
     /// match `code_hash`. Optional: a backend without it is consulted by
     /// hash as before.
     lookupIndexed: ?*const fn (ptr: *anyopaque, index: u32, code_hash: [32]u8) ?Bytecode.View = null,
-    /// Indexed twin of `admit`; same index contract as `lookupIndexed`.
+    /// Indexed twin of `admit`; same hash contract as `admit` and same index
+    /// contract as `lookupIndexed`.
     admitIndexed: ?*const fn (
         ptr: *anyopaque,
         index: u32,
