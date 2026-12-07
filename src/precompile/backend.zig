@@ -633,6 +633,18 @@ fn blake2bCompress(rounds: u32, h: *[8]u64, m: *const [16]u64, t: [2]u64, final_
     v[13] ^= t[1];
     if (final_block) v[14] = ~v[14];
 
+    if (comptime (std.simd.suggestVectorLength(u64) orelse 1) >= 4) {
+        blake2bRoundsVector(rounds, &v, m);
+    } else {
+        blake2bRoundsScalar(rounds, &v, m);
+    }
+
+    for (h, 0..) |*word, j| {
+        word.* ^= v[j] ^ v[j + 8];
+    }
+}
+
+fn blake2bRoundsScalar(rounds: u32, v: *[16]u64, m: *const [16]u64) void {
     var i: u32 = 0;
     while (i < rounds) : (i += 1) {
         const sigma = blake2b_sigma[i % blake2b_sigma.len];
@@ -647,10 +659,45 @@ fn blake2bCompress(rounds: u32, h: *[8]u64, m: *const [16]u64, t: [2]u64, final_
             v[r.b] = std.math.rotr(u64, v[r.b] ^ v[r.c], 63);
         }
     }
+}
 
-    for (h, 0..) |*word, j| {
-        word.* ^= v[j] ^ v[j + 8];
+const Blake2bRow = @Vector(4, u64);
+
+/// The rounds with the state as four rows of four words: the column step
+/// mixes rows lane by lane, and rotating rows b, c and d by one, two and three
+/// lanes lines the diagonals up for the same step.
+fn blake2bRoundsVector(rounds: u32, v: *[16]u64, m: *const [16]u64) void {
+    var a: Blake2bRow = v[0..4].*;
+    var b: Blake2bRow = v[4..8].*;
+    var c: Blake2bRow = v[8..12].*;
+    var d: Blake2bRow = v[12..16].*;
+    var i: u32 = 0;
+    while (i < rounds) : (i += 1) {
+        const s = &blake2b_sigma[i % blake2b_sigma.len];
+        blake2bMixRows(&a, &b, &c, &d, .{ m[s[0]], m[s[2]], m[s[4]], m[s[6]] }, .{ m[s[1]], m[s[3]], m[s[5]], m[s[7]] });
+        b = @shuffle(u64, b, undefined, [4]i32{ 1, 2, 3, 0 });
+        c = @shuffle(u64, c, undefined, [4]i32{ 2, 3, 0, 1 });
+        d = @shuffle(u64, d, undefined, [4]i32{ 3, 0, 1, 2 });
+        blake2bMixRows(&a, &b, &c, &d, .{ m[s[8]], m[s[10]], m[s[12]], m[s[14]] }, .{ m[s[9]], m[s[11]], m[s[13]], m[s[15]] });
+        b = @shuffle(u64, b, undefined, [4]i32{ 3, 0, 1, 2 });
+        c = @shuffle(u64, c, undefined, [4]i32{ 2, 3, 0, 1 });
+        d = @shuffle(u64, d, undefined, [4]i32{ 1, 2, 3, 0 });
     }
+    v[0..4].* = a;
+    v[4..8].* = b;
+    v[8..12].* = c;
+    v[12..16].* = d;
+}
+
+inline fn blake2bMixRows(a: *Blake2bRow, b: *Blake2bRow, c: *Blake2bRow, d: *Blake2bRow, x: Blake2bRow, y: Blake2bRow) void {
+    a.* = a.* +% b.* +% x;
+    d.* = std.math.rotr(Blake2bRow, d.* ^ a.*, 32);
+    c.* = c.* +% d.*;
+    b.* = std.math.rotr(Blake2bRow, b.* ^ c.*, 24);
+    a.* = a.* +% b.* +% y;
+    d.* = std.math.rotr(Blake2bRow, d.* ^ a.*, 16);
+    c.* = c.* +% d.*;
+    b.* = std.math.rotr(Blake2bRow, b.* ^ c.*, 63);
 }
 
 const ripemd160_r1 = [80]usize{
