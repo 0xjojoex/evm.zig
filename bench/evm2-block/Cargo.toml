@@ -1,0 +1,15 @@
+[package]
+name = "evmz-evm2-block-replay"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+evm2 = { git = "https://github.com/alloy-rs/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475" }
+evm2-eest = { git = "https://github.com/alloy-rs/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475" }
+alloy-primitives = { version = "1.5.7", default-features = false }
+
+[features]
+# EVM2's own CLI and mainnet bench enable alloy's global Keccak cache; the
+# evmz comparisons keep it off unless this is set.
+keccak-cache = ["alloy-primitives/keccak-cache-global"]
