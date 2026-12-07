@@ -87,6 +87,16 @@ pub const ParallelResources = differential_executor.Resources;
 
 pub const TransactionInput = transaction.DecodedTransaction;
 
+/// One decoded transaction of type `Transaction` with the envelope bytes its
+/// transaction-trie leaf commits to. `TransactionInput` for Ethereum's type.
+pub fn DecodedFor(comptime Transaction: type) type {
+    if (Transaction == transaction.Transaction) return TransactionInput;
+    return struct {
+        tx: Transaction,
+        encoded: []const u8,
+    };
+}
+
 pub const ExecutionCapture = block_capture.Execution;
 pub const ObservationTarget = block_capture.ObservationTarget;
 
@@ -195,14 +205,18 @@ pub const BlockInput = BlockInputType([]const []const u8, execution.NoNativeCont
 
 /// Trusted-adapter validation input. Every decoded transaction must match its
 /// encoded envelope; `applyAssumeDecoded` deliberately does not prove this.
-pub const AssumeDecodedBlockInput = BlockInputType([]const TransactionInput, execution.NoNativeContracts);
+pub const AssumeDecodedBlockInput = BlockInputType(
+    []const TransactionInput,
+    execution.NoNativeContracts,
+);
 
 /// Internal to `eth/`: shared by the differential block executor.
 pub fn assumeDecodedBlockInput(
-    input: anytype,
+    comptime NativeContract: type,
+    input: BlockInputType([]const []const u8, NativeContract),
     state_backend: Backend,
     transactions: []const TransactionInput,
-) BlockInputType([]const TransactionInput, @TypeOf(input).NativeContract) {
+) BlockInputType([]const TransactionInput, NativeContract) {
     return .{
         .env = input.env,
         .block_hash_source = input.block_hash_source,
@@ -431,17 +445,38 @@ pub fn Bind(comptime revision: Revision, comptime ExactVm: type) type {
     // The differential and production lanes build their own executors without
     // a native-contract instance, so a native engine binds validation only.
     const has_native_contracts = NativeContract != execution.NoNativeContracts;
+    // A chain's own transaction type has no raw decoder here and no BAL lane:
+    // it binds decoded validation only, like a native engine.
+    const ethereum_transactions = ExactVm.Transaction == transaction.Transaction;
+    const ethereum_types = usesEthereumTypes(ExactVm);
+    if (!ethereum_types) requireChainBlockHooks(ExactVm);
+    const validation_only = has_native_contracts or !ethereum_types;
     const BlockInputAlias = BlockInputType([]const []const u8, NativeContract);
-    const AssumeDecodedBlockInputAlias = BlockInputType([]const TransactionInput, NativeContract);
+    const AssumeDecodedBlockInputAlias = BlockInputType(
+        []const DecodedFor(ExactVm.Transaction),
+        NativeContract,
+    );
     const ProduceInputAlias = ProduceInput;
     const AssumeDecodedProduceInputAlias = AssumeDecodedProduceInput;
     const block_access_list_enabled = ExactVm.spec.block.block_access_list;
     const external_capture_enabled = supportsExternalObservationCapture(ExactVm.World);
     const bal_production_enabled = block_access_list_enabled and
-        supportsBlockProduction(ExactVm.World) and !has_native_contracts;
+        supportsBlockProduction(ExactVm.World) and !validation_only;
     const bal_differential_enabled = block_access_list_enabled and external_capture_enabled and
-        !has_native_contracts;
-    const differential_supported = external_capture_enabled and !has_native_contracts;
+        !validation_only;
+    const differential_supported = external_capture_enabled and !validation_only;
+    const Raw = struct {
+        fn apply(allocator: std.mem.Allocator, input: BlockInputAlias) !Result {
+            try requireNativeContract(has_native_contracts, input.native_contract);
+            try requireCaptureSupport(
+                external_capture_enabled,
+                ExactVm.compile_options,
+                input.capture,
+            );
+            try requireDifferentialSupport(differential_supported, input.bal_differential);
+            return applyExact(revision, ExactVm, allocator, input);
+        }
+    };
     const Producer = struct {
         fn produce(allocator: std.mem.Allocator, input: ProduceInputAlias) !ProduceOutcome {
             try requireCaptureSupport(external_capture_enabled, ExactVm.compile_options, input.capture);
@@ -483,19 +518,17 @@ pub fn Bind(comptime revision: Revision, comptime ExactVm: type) type {
         else
             struct {};
 
-        /// A spec with native contracts asserts `input.native_contract`.
-        pub fn apply(allocator: std.mem.Allocator, input: BlockInputAlias) !Result {
-            if (has_native_contracts) std.debug.assert(input.native_contract != null);
-            try requireCaptureSupport(external_capture_enabled, compile_options, input.capture);
-            try requireDifferentialSupport(differential_supported, input.bal_differential);
-            return applyExact(revision, ExactVm, allocator, input);
-        }
+        /// Decode raw Ethereum envelopes, then validate. Absent for a chain
+        /// with its own transaction type, which decodes them itself and calls
+        /// `applyAssumeDecoded`. A spec with native contracts asserts
+        /// `input.native_contract`.
+        pub const apply = if (ethereum_transactions) Raw.apply else struct {};
 
         pub fn applyAssumeDecoded(
             allocator: std.mem.Allocator,
             input: AssumeDecodedBlockInputAlias,
         ) !Result {
-            if (has_native_contracts) std.debug.assert(input.native_contract != null);
+            try requireNativeContract(has_native_contracts, input.native_contract);
             try requireCaptureSupport(external_capture_enabled, compile_options, input.capture);
             try requireDifferentialSupport(differential_supported, input.bal_differential);
             return applyAssumeDecodedExact(revision, ExactVm, allocator, input);
@@ -578,7 +611,12 @@ fn applyExact(
         revision,
         Engine,
         allocator,
-        assumeDecodedBlockInput(input, state_backend, decoded_transactions.transactions),
+        assumeDecodedBlockInput(
+            @TypeOf(input).NativeContract,
+            input,
+            state_backend,
+            decoded_transactions.transactions,
+        ),
     );
 }
 
@@ -597,7 +635,8 @@ fn applyAssumeDecodedExact(
     input.prepared_code_backend = input.prepared_code_backend orelse block_prepared_code.backend();
     resetBalReport(input);
     const result = (if (comptime Engine.spec.block.block_access_list and
-        supportsExternalObservationCapture(Engine.World))
+        supportsExternalObservationCapture(Engine.World) and
+        usesEthereumTypes(Engine))
     blk: {
         if (input.bal_differential) |report| {
             var observer = differential_executor.Observer(revision, Engine).init(
@@ -796,7 +835,7 @@ fn PayloadFold(
         /// context copy costs measurable guest steps per transaction.
         inline fn executePayloadTransaction(
             self: *const @This(),
-            entry: *const TransactionInput,
+            entry: *const DecodedFor(Engine.Transaction),
             tx_index: usize,
             accumulated: *BlockAccumulator,
             requests_hash: [32]u8,
@@ -808,7 +847,7 @@ fn PayloadFold(
 
             self.collector.block_access_index =
                 try eth_bal.transactionIndex(try block_admission.transactionCount(tx_index));
-            const tx_blob_gas_used = try transactionBlobGasUsed(revision, Engine, &entry.tx);
+            const tx_blob_gas_used = try payloadBlobGasUsed(revision, Engine, &entry.tx);
             const next_blob_gas_used = std.math.add(u64, accumulated.blob_gas_used, tx_blob_gas_used) catch return error.BlobGasOverflow;
             if (next_blob_gas_used > accumulated.blob_gas_limit) {
                 const progress = self.block.progress();
@@ -895,12 +934,16 @@ fn PayloadFold(
                 };
             }
             accumulated.blob_gas_used = next_blob_gas_used;
-            const encoded_receipt = try eth_receipt.encodeView(
-                allocator,
-                entry.tx.kind,
-                receipt,
-                &receipt_logs_bloom,
-            );
+            const encoded_receipt = if (comptime usesEthereumTypes(Engine))
+                try eth_receipt.encodeView(allocator, entry.tx.kind, receipt, &receipt_logs_bloom)
+            else
+                try Engine.Chain.encodeReceipt(
+                    allocator,
+                    &entry.tx,
+                    &included.output,
+                    receipt,
+                    &receipt_logs_bloom,
+                );
             accumulated.encoded_receipts.append(allocator, encoded_receipt) catch |err| {
                 allocator.free(encoded_receipt);
                 return err;
@@ -1144,7 +1187,11 @@ fn executeBlock(
     if (!block_rules.blockContextValid(revision, input)) return .{ .status = .header_surface_mismatch };
     if (input.env.gas_limit != 0) {
         for (input.transactions, 0..) |entry, tx_index| {
-            if (entry.tx.gas_limit > input.env.gas_limit) {
+            const tx_gas_limit = if (comptime @TypeOf(entry.tx) == transaction.Transaction)
+                entry.tx.gas_limit
+            else
+                Engine.Chain.gasLimit(&entry.tx);
+            if (tx_gas_limit > input.env.gas_limit) {
                 return .{ .status = .block_gas_exceeded, .tx_index = tx_index };
             }
         }
@@ -1545,7 +1592,7 @@ fn transactPayload(
     };
 }
 
-fn transactionRoot(allocator: std.mem.Allocator, transactions: []const TransactionInput) ![32]u8 {
+fn transactionRoot(allocator: std.mem.Allocator, transactions: anytype) ![32]u8 {
     var encoded: std.ArrayList([]const u8) = .empty;
     defer encoded.deinit(allocator);
     try encoded.ensureTotalCapacity(allocator, transactions.len);
@@ -1642,6 +1689,47 @@ pub fn deriveRequests(
 pub fn freeRequests(allocator: std.mem.Allocator, requests: []const []const u8) void {
     for (requests) |request| allocator.free(request);
     allocator.free(requests);
+}
+
+/// Blob gas of one payload transaction: Ethereum's rule, or the chain's for its
+/// own transaction type.
+fn payloadBlobGasUsed(
+    comptime revision: Revision,
+    comptime Engine: type,
+    tx: *const Engine.Transaction,
+) !u64 {
+    if (comptime Engine.Transaction == transaction.Transaction)
+        return transactionBlobGasUsed(revision, Engine, tx);
+    return Engine.Chain.blobGasUsed(tx);
+}
+
+/// Whether the engine folds Ethereum's transaction and output types, so the
+/// raw decoder, Ethereum receipts, and the BAL lanes apply.
+fn usesEthereumTypes(comptime Engine: type) bool {
+    return Engine.Transaction == transaction.Transaction and
+        Engine.Output == vm.TxExecutionResult;
+}
+
+/// Compile-time check of the block hooks a chain with its own transaction or
+/// output type must declare (see `vm.VmWithChain`). Each is required: a
+/// missing `blobGasUsed` would silently count no blob gas.
+fn requireChainBlockHooks(comptime Engine: type) void {
+    const own_transaction = Engine.Transaction != transaction.Transaction;
+    const required = [_]struct { []const u8, bool }{
+        .{ "encodeReceipt", true },
+        .{ "gasLimit", own_transaction },
+        .{ "blobGasUsed", own_transaction },
+    };
+    for (required) |hook| {
+        if (hook[1] and !@hasDecl(Engine.Chain, hook[0]))
+            @compileError("a chain with its own Transaction or Output type must declare `" ++
+                hook[0] ++ "`");
+    }
+}
+
+/// A spec with native contracts executes only with the caller's instance.
+fn requireNativeContract(comptime has_native_contracts: bool, instance: anytype) !void {
+    if (has_native_contracts and instance == null) return error.MissingNativeContract;
 }
 
 /// Internal to `eth/`: shared with the BAL candidate lane.

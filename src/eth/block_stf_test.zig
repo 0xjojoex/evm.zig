@@ -15,6 +15,7 @@ const eip7685 = @import("eip/7685.zig");
 const eip8282 = @import("eip/8282.zig");
 const eth_spec = @import("spec.zig");
 const eth_system = @import("system.zig");
+const receipt_codec = @import("receipt.zig");
 const execution = @import("../execution.zig");
 const trie = @import("trie.zig");
 const Withdrawal = @import("Withdrawal.zig");
@@ -403,6 +404,9 @@ test "BlockSTF executes a custom spec with the caller's native-contract instance
             return .{ .done = .{ .output_data = output } };
         }
     };
+    // Pinned to `.stable`: the expected roots are Osaka's one-dimensional fee
+    // arithmetic; Amsterdam's state-gas settlement charges a different
+    // `gas_used`, so `.latest` would need different expectations, not a skip.
     const Custom = t.CustomVm(.stable, .{ .native_contract = Native }) orelse
         return error.SkipZigTest;
     const Stf = block_stf.Bind(.stable, Custom);
@@ -474,12 +478,398 @@ test "BlockSTF executes a custom spec with the caller's native-contract instance
             .state_backend = try Backend.fromWitness(scratch, pre_state_root, &nodes, &.{}),
             .native_contract = &native,
             .transactions = &tx_input,
-            .root_checks = testRootChecks(expected_state_root, transactions_root, @as([32]u8, @splat(0xff))),
+            .root_checks = testRootChecks(
+                expected_state_root,
+                transactions_root,
+                @as([32]u8, @splat(0xff)),
+            ),
         });
         // Only the receipts claim is wrong; the state root matched.
         try std.testing.expectEqual(Status.receipts_root_mismatch, result.status);
         try std.testing.expectEqualSlices(u8, &expected_state_root, &result.state_root);
     }
+}
+
+test "BlockSTF runs a chain's fee routing over the block fold" {
+    // A chain's fee routing: the tip to a system address instead of the
+    // coinbase, the base fee to a vault instead of burned, and an extra
+    // upfront fee that is never refunded.
+    const Routing = struct {
+        const tip_recipient = address.addr(0xfffe);
+        const base_fee_vault = address.addr(0xbf00);
+        const extra_fee_vault = address.addr(0xe100);
+        const extra_fee: u256 = 4_321;
+
+        pub fn Transition(comptime Engine: type, comptime Ethereum: type) type {
+            return struct {
+                const Context = Engine.Context(Ethereum.Input);
+                const Outcome = transaction.TransitionOutcomeType(
+                    vm.TxExecutionResult,
+                    transaction.validation.ValidationError,
+                );
+
+                pub fn transact(
+                    context: *Context,
+                    tx: transaction.Transaction,
+                ) vm.TransactError!Outcome {
+                    const executable = switch (try Ethereum.prepare(context, tx)) {
+                        .rejected => |reason| return .{ .rejected = reason },
+                        .executable => |value| value,
+                    };
+                    var routed = executable;
+                    routed.settlement.fee_recipient = tip_recipient;
+                    routed.settlement.upfront_debit += extra_fee;
+                    routed.settlement.minimum_balance += extra_fee;
+                    const outcome = try Ethereum.transactPrepared(context, routed);
+                    switch (outcome) {
+                        .rejected => {},
+                        .completed => |output| {
+                            const base_fee = context.input().env.base_fee;
+                            try context.addBalance(extra_fee_vault, extra_fee);
+                            const base_fee_paid = @as(u256, output.gas.used) * base_fee;
+                            try context.addBalance(base_fee_vault, base_fee_paid);
+                        },
+                    }
+                    return outcome;
+                }
+            };
+        }
+    };
+    const tip_recipient = Routing.tip_recipient;
+    const base_fee_vault = Routing.base_fee_vault;
+    const extra_fee_vault = Routing.extra_fee_vault;
+    const extra_fee = Routing.extra_fee;
+    // Pinned to `.stable`: the expected roots are Osaka's one-dimensional fee
+    // arithmetic; Amsterdam's state-gas settlement charges a different
+    // `gas_used`, so `.latest` would need different expectations, not a skip.
+    // No `t` constructor takes a chain, so gate on the fork directly.
+    if (!t.forkEnabled(.stable)) return error.SkipZigTest;
+    const ChainStf = block_stf.Bind(.stable, vm.VmWithChain(eth_spec.stable, .{}, Routing));
+    const Ethereum = t.BlockStf(.stable).?;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+
+    const sender = address.addr(0x1100);
+    const recipient = address.addr(0x2200);
+    const coinbase = address.addr(0xc0b0);
+    const sender_balance: u256 = 1_000_000_000;
+    const value: u256 = 1_000;
+    const base_fee: u256 = 7;
+    const gas_price: u256 = 10;
+    const sender_key = trie.hashedAddressKey(sender);
+    const state_node = try testLeafNode(
+        scratch,
+        &sender_key,
+        try trie.accountValueFrom(scratch, .{ .balance = sender_balance }),
+    );
+    const pre_state_root = crypto.keccak256(state_node);
+    const nodes = [_][]const u8{state_node};
+    const tx_input = [_]TransactionInput{.{
+        .tx = .{
+            .kind = .legacy,
+            .sender = sender,
+            .to = recipient,
+            .value = value,
+            .gas_limit = 100_000,
+            .gas_price = gas_price,
+        },
+        .encoded = "fee-routing-transfer",
+    }};
+    const env: vm.Env = .{ .gas_limit = 1_000_000, .base_fee = base_fee, .coinbase = coinbase };
+    const transactions_root = try trie.transactionRoot(scratch, &.{tx_input[0].encoded});
+    const no_receipts_claim: [32]u8 = @splat(0xff);
+
+    const Account = struct { at: address.Address, balance: u256, nonce: u64 = 0 };
+    const Expected = struct {
+        fn root(allocator: std.mem.Allocator, accounts: []const Account) ![32]u8 {
+            const pairs = try allocator.alloc(trie.Pair, accounts.len);
+            for (accounts, pairs) |account, *pair| {
+                const key = try allocator.create([32]u8);
+                key.* = trie.hashedAddressKey(account.at);
+                pair.* = .{
+                    .key = key,
+                    .value = try trie.accountValueFrom(allocator, .{
+                        .nonce = account.nonce,
+                        .balance = account.balance,
+                    }),
+                };
+            }
+            return trie.root(allocator, pairs);
+        }
+    };
+
+    // Same block on both engines; only the fee routing differs.
+    const chain = try ChainStf.applyAssumeDecoded(scratch, .{
+        .env = env,
+        .state_backend = try Backend.fromWitness(scratch, pre_state_root, &nodes, &.{}),
+        .transactions = &tx_input,
+        .root_checks = testRootChecks(trie.empty_root_hash, transactions_root, no_receipts_claim),
+    });
+    const ethereum = try Ethereum.applyAssumeDecoded(scratch, .{
+        .env = env,
+        .state_backend = try Backend.fromWitness(scratch, pre_state_root, &nodes, &.{}),
+        .transactions = &tx_input,
+        .root_checks = testRootChecks(trie.empty_root_hash, transactions_root, no_receipts_claim),
+    });
+    // The family changes where fees go, not how much gas the transfer uses.
+    try std.testing.expectEqual(ethereum.gas_used, chain.gas_used);
+    try std.testing.expect(chain.gas_used > 0);
+    const gas_used: u256 = chain.gas_used;
+
+    const chain_root = try Expected.root(scratch, &.{
+        .{
+            .at = sender,
+            .nonce = 1,
+            .balance = sender_balance - gas_used * gas_price - value - extra_fee,
+        },
+        .{ .at = recipient, .balance = value },
+        .{ .at = tip_recipient, .balance = gas_used * (gas_price - base_fee) },
+        .{ .at = base_fee_vault, .balance = gas_used * base_fee },
+        .{ .at = extra_fee_vault, .balance = extra_fee },
+    });
+    const ethereum_root = try Expected.root(scratch, &.{
+        .{ .at = sender, .nonce = 1, .balance = sender_balance - gas_used * gas_price - value },
+        .{ .at = recipient, .balance = value },
+        .{ .at = coinbase, .balance = gas_used * (gas_price - base_fee) },
+    });
+    try std.testing.expectEqualSlices(u8, &chain_root, &chain.state_root);
+    try std.testing.expectEqualSlices(u8, &ethereum_root, &ethereum.state_root);
+
+    // And the chain block validates end to end against its own claims.
+    const valid = try ChainStf.applyAssumeDecoded(scratch, .{
+        .env = env,
+        .state_backend = try Backend.fromWitness(scratch, pre_state_root, &nodes, &.{}),
+        .transactions = &tx_input,
+        .root_checks = testRootChecks(chain_root, transactions_root, chain.receipts_root),
+        .header_claims = .{ .gas_used = chain.gas_used },
+    });
+    try std.testing.expectEqual(Status.valid, valid.status);
+}
+
+test "BlockSTF folds a chain's own transaction type with its receipts" {
+    // A deposit-shaped chain: a body holds Ethereum transactions and `mint`
+    // transactions, which credit an account without a signature or gas, bump
+    // the sender's nonce, and encode their receipt under their own type byte
+    // with the sender's nonce before the mint (as OP's `depositNonce`).
+    const Mint = struct { from: address.Address, to: address.Address, amount: u256 };
+    const Chain = struct {
+        pub const Transaction = union(enum) {
+            ethereum: transaction.Transaction,
+            mint: Mint,
+        };
+        pub const Output = struct {
+            execution: vm.TxExecutionResult,
+            deposit_nonce: ?u64 = null,
+        };
+        const mint_type: u8 = 0x7e;
+
+        pub fn Transition(comptime Engine: type, comptime Ethereum: type) type {
+            return struct {
+                const Context = Engine.Context(Ethereum.Input);
+                const Outcome = transaction.TransitionOutcomeType(
+                    Output,
+                    transaction.validation.ValidationError,
+                );
+
+                pub fn transact(context: *Context, tx: Transaction) vm.TransactError!Outcome {
+                    switch (tx) {
+                        .ethereum => |value| return switch (try Ethereum.transact(context, value)) {
+                            .rejected => |reason| .{ .rejected = reason },
+                            .completed => |execution_result| .{ .completed = .{
+                                .execution = execution_result,
+                            } },
+                        },
+                        .mint => |mint| {
+                            try context.beginTransaction();
+                            try context.runPrelude();
+                            const nonce = if (try context.accountSummary(mint.from)) |account|
+                                account.nonce
+                            else
+                                0;
+                            try context.setNonce(mint.from, nonce + 1);
+                            try context.addBalance(mint.to, mint.amount);
+                            return .{ .completed = .{
+                                .execution = .{ .status = .success },
+                                .deposit_nonce = nonce,
+                            } };
+                        },
+                    }
+                }
+            };
+        }
+
+        pub fn gasLimit(tx: *const Transaction) u64 {
+            return switch (tx.*) {
+                .ethereum => |value| value.gas_limit,
+                .mint => 0,
+            };
+        }
+
+        pub fn blobGasUsed(_: *const Transaction) u64 {
+            return 0;
+        }
+
+        /// Test framing only: the mint's receipt is its type byte, the
+        /// Ethereum payload, and the deposit nonce as 8 big-endian bytes.
+        pub fn encodeReceipt(
+            allocator: std.mem.Allocator,
+            tx: *const Transaction,
+            output: *const Output,
+            receipt: anytype,
+            logs_bloom: *const [256]u8,
+        ) ![]u8 {
+            const kind: transaction.TxKind = switch (tx.*) {
+                .ethereum => |value| value.kind,
+                .mint => .legacy,
+            };
+            const payload = try receipt_codec.encodeView(allocator, kind, receipt, logs_bloom);
+            if (tx.* == .ethereum) return payload;
+            defer allocator.free(payload);
+            var nonce: [8]u8 = undefined;
+            std.mem.writeInt(u64, &nonce, output.deposit_nonce.?, .big);
+            return std.mem.concat(allocator, u8, &.{ &.{mint_type}, payload, &nonce });
+        }
+    };
+    // Pinned to `.stable`: the expected roots are Osaka's one-dimensional fee
+    // arithmetic; Amsterdam's state-gas settlement charges a different
+    // `gas_used`, so `.latest` would need different expectations, not a skip.
+    if (!t.forkEnabled(.stable)) return error.SkipZigTest;
+    const Stf = block_stf.Bind(.stable, vm.VmWithChain(eth_spec.stable, .{}, Chain));
+    const Decoded = block_stf.DecodedFor(Chain.Transaction);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+
+    const sender = address.addr(0x1100);
+    const recipient = address.addr(0x2200);
+    const minted = address.addr(0x3300);
+    const mint_amount: u256 = 77_000;
+    const value: u256 = 1_000;
+    const sender_balance: u256 = 1_000_000_000;
+    const sender_key = trie.hashedAddressKey(sender);
+    const state_node = try testLeafNode(
+        scratch,
+        &sender_key,
+        try trie.accountValueFrom(scratch, .{ .balance = sender_balance }),
+    );
+    const pre_state_root = crypto.keccak256(state_node);
+    const nodes = [_][]const u8{state_node};
+    // The transfer runs at nonce 0, so the mint after it records nonce 1.
+    const body = [_]Decoded{
+        .{
+            .tx = .{ .ethereum = .{
+                .kind = .legacy,
+                .sender = sender,
+                .to = recipient,
+                .value = value,
+                .gas_limit = 100_000,
+            } },
+            .encoded = "transfer-envelope",
+        },
+        .{
+            .tx = .{ .mint = .{ .from = sender, .to = minted, .amount = mint_amount } },
+            .encoded = "mint-envelope",
+        },
+    };
+    const transactions_root = try trie.transactionRoot(
+        scratch,
+        &.{ body[0].encoded, body[1].encoded },
+    );
+
+    const first = try Stf.applyAssumeDecoded(scratch, .{
+        .env = .{ .gas_limit = 1_000_000 },
+        .state_backend = try Backend.fromWitness(scratch, pre_state_root, &nodes, &.{}),
+        .transactions = &body,
+        .root_checks = testRootChecks(
+            trie.empty_root_hash,
+            transactions_root,
+            @as([32]u8, @splat(0xff)),
+        ),
+    });
+    // The mint used no gas; the transfer's gas is the whole block's.
+    try std.testing.expect(first.gas_used > 0);
+
+    // Receipts in body order: the transfer's legacy receipt, then the mint's
+    // under its own type byte, carrying the transfer's cumulative gas and the
+    // sender's nonce before the mint.
+    const transfer_receipt = try encodeReceipt(scratch, .legacy, .{
+        .status = .success,
+        .cumulative_gas_used = first.gas_used,
+    });
+    const mint_payload = try encodeReceipt(scratch, .legacy, .{
+        .status = .success,
+        .cumulative_gas_used = first.gas_used,
+    });
+    const mint_receipt = try std.mem.concat(scratch, u8, &.{
+        &.{Chain.mint_type},
+        mint_payload,
+        &.{ 0, 0, 0, 0, 0, 0, 0, 1 },
+    });
+    const receipts = [_][]const u8{ transfer_receipt, mint_receipt };
+    const expected_receipts_root = try trie.receiptRoot(scratch, &receipts);
+    try std.testing.expectEqualSlices(u8, &expected_receipts_root, &first.receipts_root);
+
+    const minted_key = trie.hashedAddressKey(minted);
+    const recipient_key = trie.hashedAddressKey(recipient);
+    const post_pairs = [_]trie.Pair{
+        .{
+            .key = &sender_key,
+            .value = try trie.accountValueFrom(scratch, .{
+                .nonce = 2,
+                .balance = sender_balance - value,
+            }),
+        },
+        .{
+            .key = &recipient_key,
+            .value = try trie.accountValueFrom(scratch, .{ .balance = value }),
+        },
+        .{
+            .key = &minted_key,
+            .value = try trie.accountValueFrom(scratch, .{ .balance = mint_amount }),
+        },
+    };
+    const expected_state_root = try trie.root(scratch, &post_pairs);
+    try std.testing.expectEqualSlices(u8, &expected_state_root, &first.state_root);
+    const valid_claims = testRootChecks(
+        expected_state_root,
+        transactions_root,
+        expected_receipts_root,
+    );
+
+    const valid = try Stf.applyAssumeDecoded(scratch, .{
+        .env = .{ .gas_limit = 1_000_000 },
+        .state_backend = try Backend.fromWitness(scratch, pre_state_root, &nodes, &.{}),
+        .transactions = &body,
+        .root_checks = valid_claims,
+        .header_claims = .{ .gas_used = first.gas_used },
+    });
+    try std.testing.expectEqual(Status.valid, valid.status);
+
+    // The block-gas precheck reads the chain's `gasLimit`: a transfer whose
+    // limit exceeds the block's stops the block before execution.
+    const over_limit = try Stf.applyAssumeDecoded(scratch, .{
+        .env = .{ .gas_limit = 50_000 },
+        .state_backend = try Backend.fromWitness(scratch, pre_state_root, &nodes, &.{}),
+        .transactions = &body,
+        .root_checks = valid_claims,
+    });
+    try std.testing.expectEqual(Status.block_gas_exceeded, over_limit.status);
+    try std.testing.expectEqual(@as(?usize, 0), over_limit.tx_index);
+
+    // A chain transaction that its transition rejects ends the block there.
+    var stale_body = body;
+    stale_body[0].tx.ethereum.nonce = 5;
+    const rejected = try Stf.applyAssumeDecoded(scratch, .{
+        .env = .{ .gas_limit = 1_000_000 },
+        .state_backend = try Backend.fromWitness(scratch, pre_state_root, &nodes, &.{}),
+        .transactions = &stale_body,
+        .root_checks = valid_claims,
+    });
+    try std.testing.expectEqual(Status.transaction_rejected, rejected.status);
+    try std.testing.expectEqual(@as(?usize, 0), rejected.tx_index);
 }
 
 test "BlockSTF reports root mismatches and invalid witness" {

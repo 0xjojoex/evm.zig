@@ -239,6 +239,7 @@ pub fn Executor(comptime revision: Revision, comptime Engine: type) type {
             };
             defer decoded_transactions.deinit(arena.allocator());
             return self.runAssumeDecoded(block_stf.assumeDecodedBlockInput(
+                block_stf.BlockInput.NativeContract,
                 input,
                 state_backend,
                 decoded_transactions.transactions,

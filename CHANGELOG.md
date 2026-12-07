@@ -14,16 +14,31 @@ Releases follow [the release policy](https://github.com/0xjojoex/evm.zig/blob/ma
 
 ### Added
 
-- Full-block replay over a custom spec. `stateless.RevisionValidatorFor(revision,
-  spec, options)` validates a block from a witness on `revision`'s header
-  lineage (Prague or Osaka) while executing `spec`, such as a chain's
-  `eth.osaka.extend(...)`. A spec with native contracts takes its instance
-  through the new `native_contract` field of the validator's
-  `ValidationOptions` and of `eth.block_stf`'s `BlockInput` and
-  `AssumeDecodedBlockInput`; both input types are now per engine (`Bind`'s
-  `BlockInput`) and unchanged for specs without native contracts. An engine
-  with native contracts binds validation only: no BAL differential lane and
-  no block production. Experimental.
+- Full-block replay over a custom spec and chain.
+  `stateless.RevisionValidatorFor(revision, spec, Chain, options)` validates a
+  block from a witness on `revision`'s header lineage (Prague or Osaka) while
+  executing `spec` and `Chain`, such as a chain's `eth.osaka.extend(...)` with
+  its own fee routing; `RevisionValidatorWithOptions` calls it with
+  `ethereum_chain`. A spec with native contracts takes its instance through
+  the `native_contract` field of the validator's `ValidationOptions`
+  (`stateless.ValidationOptionsFor(NativeContract)`), where it is required,
+  and of `eth.block_stf`'s inputs, where a missing one returns
+  `error.MissingNativeContract`. Experimental.
+- `VmWithChain(spec, options, Chain)` compiles a VM whose transactions are a
+  chain's own, and `ethereum_chain` is the default `VmType` uses.
+  `Chain.Transition(Engine, Ethereum)` returns the chain's `transact`; it
+  usually calls `Ethereum.prepare`, adjusts the settlement plan (an extra
+  upfront fee, a different fee recipient), calls `Ethereum.transactPrepared`,
+  and may then credit balances, such as the base fee to a vault, inside the
+  same transaction. `Chain.Transaction` may replace `transaction.Transaction`,
+  such as with a union of Ethereum transactions and deposits, and
+  `Chain.Output` may extend the transaction result, such as with a deposit
+  nonce. Such a chain declares `gasLimit`, `blobGasUsed`, and
+  `encodeReceipt`, which receives the chain's output.
+  `eth.block_stf.Bind` folds its blocks through `applyAssumeDecoded` over
+  `eth.block_stf.DecodedFor(Transaction)`, so the chain's transactions and
+  receipts reach the transactions root, receipts root, state root, and gas
+  used without any chain rule in evmz. Experimental.
 - `crypto.bls.SecretKey`: BLS signing over blst for tests, simulators, and
   devnets that play validators: `fromSeed` (IETF `KeyGen`, as EIP-2333's
   master key), `publicKey`, `add` (so one `sign` with a committee's summed
@@ -72,6 +87,12 @@ Releases follow [the release policy](https://github.com/0xjojoex/evm.zig/blob/ma
 
 ### Changed
 
+- `eth.block_stf.Bind` over an engine with native contracts, or over a
+  chain with its own transaction or output type, now binds validation only:
+  `produce`, `produceAssumeDecoded`, and `BalExecutor` are absent, a chain
+  type also has no raw `apply`, and `Bind(...).BlockInput` carries the
+  engine's `native_contract` type. Ethereum engines are unchanged.
+  Experimental.
 - `transactInBlock` and `transactInBlockWithPrelude` on `Vm.Program` types take
   the transaction input as `*const Input` instead of by value, which removes a
   copy of the input on every transaction. Callers pass `&input`.

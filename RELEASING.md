@@ -118,7 +118,11 @@ release.
     `nextBaseFeeWith`.
   - Block validation and replay: `eth.block_stf` (`Exact`, `Bind`, their
     inputs, `Result`, `Status`, `RootChecks`, `HeaderClaims`) and the
-    `stateless` validators, `Input`, and `ValidationOptions`.
+    `stateless` validators, `Input`, `ValidationOptions`, and
+    `ValidationOptionsFor`.
+  - Chains: `VmWithChain`, `ethereum_chain`, `eth.block_stf.DecodedFor`,
+    `Engine.Program`, and the `Engine.Context` a chain's transition runs
+    against.
 - **Internal:** everything else, including `state.sparse_hash_map` and
   `stateless.testing`. Internal declarations may change or disappear in any
   release.
