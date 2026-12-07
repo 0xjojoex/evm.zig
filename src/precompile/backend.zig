@@ -205,8 +205,21 @@ const NativeBackend = struct {
         const h_factor = hash_scalar.mul(s_inverse).toBytes(.big);
         const r_factor = r.mul(s_inverse).toBytes(.big);
         const recovered = P256.mulDoubleBasePublic(P256.basePoint, h_factor, public_key, r_factor, .big) catch return false;
-        const recovered_x = recovered.affineCoordinates().x.toBytes(.big);
-        return r.equivalent(p256ScalarFromWord(recovered_x));
+
+        // Accept when x(R) mod n == r. The point is projective, x(R) = X / Z,
+        // and x(R) < p < 2n, so x(R) is r or r + n; compare X with r * Z and
+        // (r + n) * Z instead of inverting Z. The identity, Z = 0, has no x and
+        // would match every r.
+        if (recovered.z.isZero()) return false;
+        const n = P256.scalar.field_order;
+        const r_fe = P256.Fe.fromBytes(input[32..64].*, .big) catch unreachable; // r < n < p
+        if (recovered.x.equivalent(r_fe.mul(recovered.z))) return true;
+        const r_word = std.mem.readInt(u256, input[32..64], .big);
+        if (r_word >= P256.Fe.field_order - n) return false;
+        var r_plus_n: [32]u8 = undefined;
+        std.mem.writeInt(u256, &r_plus_n, r_word + n, .big);
+        const r_plus_n_fe = P256.Fe.fromBytes(r_plus_n, .big) catch unreachable;
+        return recovered.x.equivalent(r_plus_n_fe.mul(recovered.z));
     }
 
     fn bls12Status(status_code: c_int) Status {
