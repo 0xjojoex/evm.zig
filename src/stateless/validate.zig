@@ -53,18 +53,28 @@ pub const Error = std.mem.Allocator.Error || rlp.ParseError || trie.Error || sta
 
 pub const CommitOutput = @import("../eth/block_stf.zig").CommitOutput;
 
-pub const Options = struct {
-    /// Prove every BAL-declared account/storage path before execution. Disabled
-    /// by default because witness-backed readers would otherwise traverse the
-    /// same proofs again during execution.
-    precheck_block_access_list_state: bool = false,
-    /// Optional expected-vs-observed BAL diagnostics.
-    bal_differential: ?*block_stf.BalDifferentialReport = null,
-    /// Optional accepted block-final delta and commitment node updates.
-    /// Validation clears it on entry and populates it only after every claim
-    /// matches.
-    commit_output: ?*CommitOutput = null,
-};
+/// Per-call options of a validator whose spec has no native contracts.
+pub const Options = OptionsFor(@import("../execution.zig").NoNativeContracts);
+
+/// Per-call validation options for a spec whose `native_contract` is
+/// `NativeContract`. Each validator names its own as `ValidationOptions`.
+pub fn OptionsFor(comptime NativeContract: type) type {
+    return struct {
+        /// Prove every BAL-declared account/storage path before execution. Disabled
+        /// by default because witness-backed readers would otherwise traverse the
+        /// same proofs again during execution.
+        precheck_block_access_list_state: bool = false,
+        /// Optional expected-vs-observed BAL diagnostics.
+        bal_differential: ?*block_stf.BalDifferentialReport = null,
+        /// Optional accepted block-final delta and commitment node updates.
+        /// Validation clears it on entry and populates it only after every claim
+        /// matches.
+        commit_output: ?*CommitOutput = null,
+        /// The engine's native-contract instance, borrowed for the call. Required
+        /// when the spec defines native contracts. Experimental.
+        native_contract: ?*NativeContract = null,
+    };
+}
 
 /// Comptime configuration of a stateless validator, distinct from the
 /// per-call `stateless.ValidationOptions`. A struct rather than bare
@@ -112,14 +122,24 @@ pub fn RevisionValidatorWithOptions(
     comptime revision: Revision,
     comptime options: CompileOptions,
 ) type {
+    return RevisionValidatorFor(revision, eth_spec.specAt(revision), options);
+}
+
+/// Stateless validator for a custom `spec` on `revision`'s header lineage, such
+/// as a chain that extends a mainnet fork (`eth.osaka.extend(...)`). Header and
+/// body rules follow `revision`; execution follows `spec`. A spec with native
+/// contracts takes its instance through `ValidationOptions.native_contract`.
+/// Experimental.
+pub fn RevisionValidatorFor(
+    comptime revision: Revision,
+    comptime spec: Spec,
+    comptime options: CompileOptions,
+) type {
     switch (revision) {
         .prague, .osaka => {},
         else => @compileError("revision stateless validation supports Prague and Osaka"),
     }
-    return ValidatorType(block_stf.Bind(
-        revision,
-        Vm.VmWithOptions(eth_spec.specAt(revision), options.vm),
-    ));
+    return ValidatorType(block_stf.Bind(revision, Vm.VmWithOptions(spec, options.vm)));
 }
 
 fn requireAmsterdamSpec(comptime spec: Spec) void {
@@ -135,16 +155,19 @@ fn ValidatorType(comptime ExactBlockStf: type) type {
         /// reads them back.
         pub const compile_options = ExactBlockStf.compile_options;
         pub const BlockStf = ExactBlockStf;
+        /// Per-call options; carries the native-contract instance when the
+        /// spec defines native contracts.
+        pub const ValidationOptions = OptionsFor(ExactBlockStf.spec.native_contract);
 
         /// Uses the caller-owned invocation lifetime for all validation memory.
         pub fn validate(allocator: std.mem.Allocator, input: input_mod.Input) Error!block_stf.Result {
-            return validateWithScratchExact(ExactBlockStf, allocator, &input, null, .{});
+            return validateWithScratchExact(ExactBlockStf, allocator, &input, null, ValidationOptions{});
         }
 
         pub fn validateWithOptions(
             allocator: std.mem.Allocator,
             input: input_mod.Input,
-            validation_options: Options,
+            validation_options: ValidationOptions,
         ) Error!block_stf.Result {
             return validateWithScratchExact(ExactBlockStf, allocator, &input, null, validation_options);
         }
@@ -154,14 +177,14 @@ fn ValidatorType(comptime ExactBlockStf: type) type {
             input: input_mod.Input,
             capture: ?block_stf.ExecutionCapture,
         ) Error!block_stf.Result {
-            return validateWithScratchExact(ExactBlockStf, allocator, &input, capture, .{});
+            return validateWithScratchExact(ExactBlockStf, allocator, &input, capture, ValidationOptions{});
         }
 
         pub fn validateWithCaptureOptions(
             allocator: std.mem.Allocator,
             input: input_mod.Input,
             capture: ?block_stf.ExecutionCapture,
-            validation_options: Options,
+            validation_options: ValidationOptions,
         ) Error!block_stf.Result {
             return validateWithScratchExact(
                 ExactBlockStf,
@@ -179,7 +202,7 @@ fn validateWithScratchExact(
     allocator: std.mem.Allocator,
     input: *const input_mod.Input,
     capture: ?block_stf.ExecutionCapture,
-    options: Options,
+    options: anytype,
 ) Error!block_stf.Result {
     if (options.commit_output) |output| output.deinit();
     const block = &input.block;
@@ -215,7 +238,7 @@ fn validateExact(
     allocator: std.mem.Allocator,
     input: *const input_mod.Input,
     capture: ?block_stf.ExecutionCapture,
-    options: Options,
+    options: anytype,
     header_chain: *HeaderChain,
     parent_header: ParsedHeader,
 ) Error!block_stf.Result {
@@ -288,6 +311,7 @@ fn validateExact(
         .capture = capture,
         .bal_differential = options.bal_differential,
         .commit_output = options.commit_output,
+        .native_contract = options.native_contract,
         // Future optimization: verified values can seed the execution overlay
         // or reader cache, after which this can become the default without
         // repeating proof traversal. It never changes EVM warmth semantics.
@@ -298,7 +322,7 @@ fn validateExact(
     }) catch |err| return mapBlockError(err);
 }
 
-fn shouldPrecheckBlockAccessListState(revision: Revision, options: Options) bool {
+fn shouldPrecheckBlockAccessListState(revision: Revision, options: anytype) bool {
     return revision.isImpl(.amsterdam) and options.precheck_block_access_list_state;
 }
 
@@ -720,11 +744,11 @@ test "shape rejection clears reused commit output" {
 }
 
 test "stateless BAL witness precheck is an explicit Amsterdam option" {
-    try std.testing.expect(!shouldPrecheckBlockAccessListState(.amsterdam, .{}));
-    try std.testing.expect(shouldPrecheckBlockAccessListState(.amsterdam, .{
+    try std.testing.expect(!shouldPrecheckBlockAccessListState(.amsterdam, Options{}));
+    try std.testing.expect(shouldPrecheckBlockAccessListState(.amsterdam, Options{
         .precheck_block_access_list_state = true,
     }));
-    try std.testing.expect(!shouldPrecheckBlockAccessListState(.prague, .{
+    try std.testing.expect(!shouldPrecheckBlockAccessListState(.prague, Options{
         .precheck_block_access_list_state = true,
     }));
 }

@@ -116,6 +116,9 @@ release.
     `encodeShapeAlloc`, `encodedShapeLen`, and `shapeHash`.
   - The parameterised base fee: `eth.block_rules.BaseFeeParams` and
     `nextBaseFeeWith`.
+  - Block validation and replay: `eth.block_stf` (`Exact`, `Bind`, their
+    inputs, `Result`, `Status`, `RootChecks`, `HeaderClaims`) and the
+    `stateless` validators, `Input`, and `ValidationOptions`.
 - **Internal:** everything else, including `state.sparse_hash_map` and
   `stateless.testing`. Internal declarations may change or disappear in any
   release.

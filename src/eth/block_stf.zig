@@ -148,8 +148,11 @@ pub const ParentHeaderContext = struct {
     }
 };
 
-fn BlockInputType(comptime Transactions: type) type {
+fn BlockInputType(comptime Transactions: type, comptime NativeContractType: type) type {
     return struct {
+        /// The bound engine's `Spec.native_contract`.
+        pub const NativeContract = NativeContractType;
+
         env: Env = .{},
         block_hash_source: ?BlockHashSource = null,
         block_header: ?BlockHeader = null,
@@ -179,23 +182,27 @@ fn BlockInputType(comptime Transactions: type) type {
         /// This is independent from resource preparation and never changes
         /// transaction warm/cold gas semantics.
         precheck_block_access_list_state: bool = false,
+        /// The engine's native-contract instance, borrowed for the call.
+        /// Required when the spec defines native contracts; Ethereum specs
+        /// have none. Experimental, like `Spec.native_contract`.
+        native_contract: ?*NativeContract = null,
     };
 }
 
 /// Checked validation input. Transactions are canonical raw envelopes decoded
 /// once inside `apply`, then the same bytes feed the transaction trie.
-pub const BlockInput = BlockInputType([]const []const u8);
+pub const BlockInput = BlockInputType([]const []const u8, execution.NoNativeContracts);
 
 /// Trusted-adapter validation input. Every decoded transaction must match its
 /// encoded envelope; `applyAssumeDecoded` deliberately does not prove this.
-pub const AssumeDecodedBlockInput = BlockInputType([]const TransactionInput);
+pub const AssumeDecodedBlockInput = BlockInputType([]const TransactionInput, execution.NoNativeContracts);
 
 /// Internal to `eth/`: shared by the differential block executor.
 pub fn assumeDecodedBlockInput(
-    input: BlockInput,
+    input: anytype,
     state_backend: Backend,
     transactions: []const TransactionInput,
-) AssumeDecodedBlockInput {
+) BlockInputType([]const TransactionInput, @TypeOf(input).NativeContract) {
     return .{
         .env = input.env,
         .block_hash_source = input.block_hash_source,
@@ -215,11 +222,12 @@ pub fn assumeDecodedBlockInput(
         .capture = input.capture,
         .bal_differential = input.bal_differential,
         .precheck_block_access_list_state = input.precheck_block_access_list_state,
+        .native_contract = input.native_contract,
     };
 }
 
 /// Internal to `eth/`: shared by the differential block executor.
-pub fn resetBalReport(input: AssumeDecodedBlockInput) void {
+pub fn resetBalReport(input: anytype) void {
     if (input.bal_differential) |report| report.reset();
 }
 
@@ -233,7 +241,7 @@ pub const Claims = struct {
 };
 
 /// Internal to `eth/`: shared by the differential block executor.
-pub fn validationClaims(input: AssumeDecodedBlockInput) Claims {
+pub fn validationClaims(input: anytype) Claims {
     return .{
         .root_checks = input.root_checks,
         .header = input.header_claims,
@@ -419,15 +427,21 @@ pub fn Bind(comptime revision: Revision, comptime ExactVm: type) type {
         @compileError("engine spec block_access_list disagrees with the " ++
             @tagName(revision) ++ " header lineage");
     }
-    const BlockInputAlias = BlockInput;
-    const AssumeDecodedBlockInputAlias = AssumeDecodedBlockInput;
+    const NativeContract = ExactVm.spec.native_contract;
+    // The differential and production lanes build their own executors without
+    // a native-contract instance, so a native engine binds validation only.
+    const has_native_contracts = NativeContract != execution.NoNativeContracts;
+    const BlockInputAlias = BlockInputType([]const []const u8, NativeContract);
+    const AssumeDecodedBlockInputAlias = BlockInputType([]const TransactionInput, NativeContract);
     const ProduceInputAlias = ProduceInput;
     const AssumeDecodedProduceInputAlias = AssumeDecodedProduceInput;
     const block_access_list_enabled = ExactVm.spec.block.block_access_list;
     const external_capture_enabled = supportsExternalObservationCapture(ExactVm.World);
     const bal_production_enabled = block_access_list_enabled and
-        supportsBlockProduction(ExactVm.World);
-    const bal_differential_enabled = block_access_list_enabled and external_capture_enabled;
+        supportsBlockProduction(ExactVm.World) and !has_native_contracts;
+    const bal_differential_enabled = block_access_list_enabled and external_capture_enabled and
+        !has_native_contracts;
+    const differential_supported = external_capture_enabled and !has_native_contracts;
     const Producer = struct {
         fn produce(allocator: std.mem.Allocator, input: ProduceInputAlias) !ProduceOutcome {
             try requireCaptureSupport(external_capture_enabled, ExactVm.compile_options, input.capture);
@@ -469,9 +483,11 @@ pub fn Bind(comptime revision: Revision, comptime ExactVm: type) type {
         else
             struct {};
 
+        /// A spec with native contracts asserts `input.native_contract`.
         pub fn apply(allocator: std.mem.Allocator, input: BlockInputAlias) !Result {
+            if (has_native_contracts) std.debug.assert(input.native_contract != null);
             try requireCaptureSupport(external_capture_enabled, compile_options, input.capture);
-            try requireDifferentialSupport(external_capture_enabled, input.bal_differential);
+            try requireDifferentialSupport(differential_supported, input.bal_differential);
             return applyExact(revision, ExactVm, allocator, input);
         }
 
@@ -479,8 +495,9 @@ pub fn Bind(comptime revision: Revision, comptime ExactVm: type) type {
             allocator: std.mem.Allocator,
             input: AssumeDecodedBlockInputAlias,
         ) !Result {
+            if (has_native_contracts) std.debug.assert(input.native_contract != null);
             try requireCaptureSupport(external_capture_enabled, compile_options, input.capture);
-            try requireDifferentialSupport(external_capture_enabled, input.bal_differential);
+            try requireDifferentialSupport(differential_supported, input.bal_differential);
             return applyAssumeDecodedExact(revision, ExactVm, allocator, input);
         }
     };
@@ -543,7 +560,7 @@ fn applyExact(
     comptime revision: Revision,
     comptime Engine: type,
     allocator: std.mem.Allocator,
-    input: BlockInput,
+    input: anytype,
 ) !Result {
     var state_backend = input.state_backend;
 
@@ -572,7 +589,7 @@ fn applyAssumeDecodedExact(
     comptime revision: Revision,
     comptime Engine: type,
     allocator: std.mem.Allocator,
-    caller_input: AssumeDecodedBlockInput,
+    caller_input: anytype,
 ) !Result {
     var block_prepared_code: BlockPreparedCode = .init(allocator);
     defer block_prepared_code.deinit();
@@ -1189,6 +1206,12 @@ fn executeBlock(
         .state = executor_state,
         .prepared_code_backend = input.prepared_code_backend,
         .block_hash_source = input.block_hash_source,
+        // Production inputs carry no instance; `Bind` disables production
+        // for engines that need one.
+        .native_contract = if (@hasField(@TypeOf(input), "native_contract"))
+            input.native_contract
+        else
+            null,
     });
     const executor = &run.executor.?;
     if (bal_claim.counts) |counts| {

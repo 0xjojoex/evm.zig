@@ -15,6 +15,7 @@ const eip7685 = @import("eip/7685.zig");
 const eip8282 = @import("eip/8282.zig");
 const eth_spec = @import("spec.zig");
 const eth_system = @import("system.zig");
+const execution = @import("../execution.zig");
 const trie = @import("trie.zig");
 const Withdrawal = @import("Withdrawal.zig");
 const rlp = @import("rlp");
@@ -379,6 +380,106 @@ test "BlockSTF stores PREVRANDAO as EVM word" {
 
     try std.testing.expectEqual(Status.valid, result.status);
     try std.testing.expectEqualSlices(u8, &expected_state_root, &result.state_root);
+}
+
+test "BlockSTF executes a custom spec with the caller's native-contract instance" {
+    // Returns its instance's word, so the stored value says which instance ran.
+    const Native = struct {
+        word: u256,
+
+        const native_address = address.addr(0x1234);
+
+        pub fn active(candidate: address.Address) bool {
+            return candidate.eql(native_address);
+        }
+
+        pub fn execute(
+            self: *@This(),
+            _: anytype,
+            call: execution.NativeContractCall,
+        ) !execution.NativeContractStep {
+            const output = try call.allocator.alloc(u8, 32);
+            std.mem.writeInt(u256, output[0..32], self.word, .big);
+            return .{ .done = .{ .output_data = output } };
+        }
+    };
+    const Custom = t.CustomVm(.stable, .{ .native_contract = Native }) orelse
+        return error.SkipZigTest;
+    const Stf = block_stf.Bind(.stable, Custom);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+
+    const sender = address.addr(0x1100);
+    const sender_key = trie.hashedAddressKey(sender);
+    const sender_account_value = try trie.accountValueFrom(scratch, .{ .balance = 1_000_000 });
+    const state_node = try testLeafNode(scratch, &sender_key, sender_account_value);
+    const pre_state_root = crypto.keccak256(state_node);
+    const nodes = [_][]const u8{state_node};
+
+    // CALL the native for 32 bytes of output, then SSTORE it at slot 0.
+    const init_code = [_]u8{
+        0x60, 0x20, // PUSH1 32 (out size)
+        0x60, 0x00, // PUSH1 0 (out offset)
+        0x60, 0x00, // PUSH1 0 (in size)
+        0x60, 0x00, // PUSH1 0 (in offset)
+        0x60, 0x00, // PUSH1 0 (value)
+        0x61, 0x12, 0x34, // PUSH2 native
+        0x5a, // GAS
+        0xf1, // CALL
+        0x50, // POP
+        0x60, 0x00, // PUSH1 0
+        0x51, // MLOAD
+        0x60, 0x00, // PUSH1 0
+        0x55, // SSTORE
+        0x00, // STOP
+    };
+    const tx_input = [_]TransactionInput{.{
+        .tx = .{
+            .kind = .legacy,
+            .sender = sender,
+            .gas_limit = 200_000,
+            .to = null,
+            .input = &init_code,
+        },
+        .encoded = "create-native-probe",
+    }};
+    const transactions_root = try trie.transactionRoot(scratch, &.{tx_input[0].encoded});
+
+    const words = [_]u256{ 0x0bad_cafe, 0x1234_5678_9abc };
+    for (words) |word| {
+        const storage_key = trie.hashedStorageKey(0);
+        const storage_value = try trie.storageValue(scratch, word);
+        const storage_pairs = [_]trie.Pair{.{ .key = &storage_key, .value = storage_value }};
+        const created_key = trie.hashedAddressKey(address.create(sender, 0));
+        const post_state_pairs = [_]trie.Pair{
+            .{
+                .key = &sender_key,
+                .value = try trie.accountValueFrom(scratch, .{ .nonce = 1, .balance = 1_000_000 }),
+            },
+            .{
+                .key = &created_key,
+                .value = try trie.accountValueFrom(scratch, .{
+                    .nonce = 1,
+                    .storage_root = try trie.root(scratch, &storage_pairs),
+                }),
+            },
+        };
+        const expected_state_root = try trie.root(scratch, &post_state_pairs);
+
+        var native: Native = .{ .word = word };
+        const result = try Stf.applyAssumeDecoded(scratch, .{
+            .env = .{ .gas_limit = 200_000 },
+            .state_backend = try Backend.fromWitness(scratch, pre_state_root, &nodes, &.{}),
+            .native_contract = &native,
+            .transactions = &tx_input,
+            .root_checks = testRootChecks(expected_state_root, transactions_root, @as([32]u8, @splat(0xff))),
+        });
+        // Only the receipts claim is wrong; the state root matched.
+        try std.testing.expectEqual(Status.receipts_root_mismatch, result.status);
+        try std.testing.expectEqualSlices(u8, &expected_state_root, &result.state_root);
+    }
 }
 
 test "BlockSTF reports root mismatches and invalid witness" {

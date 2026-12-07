@@ -14,6 +14,16 @@ Releases follow [the release policy](https://github.com/0xjojoex/evm.zig/blob/ma
 
 ### Added
 
+- Full-block replay over a custom spec. `stateless.RevisionValidatorFor(revision,
+  spec, options)` validates a block from a witness on `revision`'s header
+  lineage (Prague or Osaka) while executing `spec`, such as a chain's
+  `eth.osaka.extend(...)`. A spec with native contracts takes its instance
+  through the new `native_contract` field of the validator's
+  `ValidationOptions` and of `eth.block_stf`'s `BlockInput` and
+  `AssumeDecodedBlockInput`; both input types are now per engine (`Bind`'s
+  `BlockInput`) and unchanged for specs without native contracts. An engine
+  with native contracts binds validation only: no BAL differential lane and
+  no block production. Experimental.
 - `crypto.bls.SecretKey`: BLS signing over blst for tests, simulators, and
   devnets that play validators: `fromSeed` (IETF `KeyGen`, as EIP-2333's
   master key), `publicKey`, `add` (so one `sign` with a committee's summed
