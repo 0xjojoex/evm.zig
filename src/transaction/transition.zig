@@ -291,6 +291,9 @@ pub fn ImplType(
                 .legacy_nonce = if (sender_account) |account| account.nonce else 0,
                 .receipts = journal.frameReceipts(),
             };
+            // The root session keeps this stack pointer until `finish` or
+            // `discard` closes it. Only `frameApprove` reads it, and only from
+            // a frame run below, so it is never read after this returns.
             var session = scope;
             session.context.transaction.frame_transaction = &frame_transaction;
             const coinbase = scope.context.block.coinbase;

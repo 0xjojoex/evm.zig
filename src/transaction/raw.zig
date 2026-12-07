@@ -643,12 +643,13 @@ fn inspectFrame(payload: []const u8) Error!Counts {
         _ = try fields.next(); // nonce_seq
     }
     _ = try fields.next(); // sender
-    counts.frames = try inspectLists(try fields.next());
-    counts.signatures = try inspectLists(try fields.next());
     // The decoder sizes its storage from these counts before any fork check,
-    // and a one-byte item decodes into a much larger value. No frame spec
-    // admits more than `maxInt(u8)` frames or keys (`Params.max_frames`,
-    // `KeyedNonces.max_keys`), so larger counts are rejected here.
+    // so each item must have its full field list: an empty item would reserve
+    // a decoded frame or signature for one input byte. No frame spec admits
+    // more than `maxInt(u8)` frames or keys (`Params.max_frames`,
+    // `KeyedNonces.max_keys`), so larger counts are rejected here too.
+    counts.frames = try inspectShapedLists(try fields.next(), 6, 3);
+    counts.signatures = try inspectShapedLists(try fields.next(), 4, null);
     if (counts.frames > max_frame_items or counts.nonce_keys > max_frame_items)
         return error.InvalidTransactionFormat;
     _ = try fields.next(); // fees
@@ -692,6 +693,28 @@ fn inspectLists(item: rlp.Item) Error!usize {
     var count: usize = 0;
     while (!list.isDone()) {
         _ = try list.nextList();
+        count = try std.math.add(usize, count, 1);
+    }
+    try list.expectDone();
+    return count;
+}
+
+/// Count a list of lists that each hold exactly `field_count` items, the one
+/// at `pair_index` (if any) itself a two-item list.
+fn inspectShapedLists(item: rlp.Item, field_count: usize, pair_index: ?usize) Error!usize {
+    var list = try item.listCursor();
+    var count: usize = 0;
+    while (!list.isDone()) {
+        var entry = try list.nextList();
+        for (0..field_count) |index| {
+            const field = try entry.next();
+            if (pair_index == index) {
+                var pair = try field.listCursor();
+                for (0..2) |_| _ = try pair.next();
+                try pair.expectDone();
+            }
+        }
+        try entry.expectDone();
         count = try std.math.add(usize, count, 1);
     }
     try list.expectDone();
@@ -929,4 +952,21 @@ test "raw decoder bounds frame envelope counts before sizing storage" {
     const above_limit = try envelope.frameEnvelopeWithKeys(allocator, std.math.maxInt(u8) + 1);
     defer allocator.free(above_limit);
     try std.testing.expectError(error.InvalidTransactionFormat, decodeRaw(allocator, above_limit));
+
+    // rlp([chain_id, [], seq, sender, frames, signatures, fees, []]) with one
+    // empty item in the frame or signature list. Filling rejects it too, so
+    // the sizing pass is checked directly: it must not count it.
+    var empty_item: [32]u8 = undefined;
+    @memcpy(empty_item[0..4], &[_]u8{ 0xdf, 0x01, 0xc0, 0x80 });
+    empty_item[4] = 0x94;
+    @memset(empty_item[5..25], 0);
+    for ([_][4]u8{ .{ 0xc1, 0xc0, 0xc0, 0xc2 }, .{ 0xc0, 0xc1, 0xc0, 0xc2 } }) |lists| {
+        @memcpy(empty_item[25..29], &lists);
+        @memcpy(empty_item[29..32], &[_]u8{ 0x80, 0x80, 0xc0 });
+        try std.testing.expect(std.meta.isError(inspectFrame(&empty_item)));
+    }
+    // The same envelope with empty frame and signature lists is well formed.
+    empty_item[0] = 0xde;
+    @memcpy(empty_item[25..31], &[_]u8{ 0xc0, 0xc0, 0xc2, 0x80, 0x80, 0xc0 });
+    try std.testing.expectEqual(@as(usize, 0), (try inspectFrame(empty_item[0..31])).frames);
 }

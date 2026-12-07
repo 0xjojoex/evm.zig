@@ -278,8 +278,8 @@ fn revFromSpec(revision: evmz.eth.Revision) !evmc.evmc_revision {
         .prague => evmc.EVMC_PRAGUE,
         .osaka => evmc.EVMC_OSAKA,
         // evmone v0.25.0, the latest release, has no Bogotá revision, nor does
-        // its master. Bogotá's interpreter is Amsterdam's: frame transactions
-        // add no opcode in core yet.
+        // its master. Amsterdam is the nearest; a Bogotá comparison differs on
+        // the frame opcodes, SELFDESTRUCT (EIP-4758), and ecRecover (EIP-8151).
         .amsterdam, .bogota => evmc.EVMC_AMSTERDAM,
     };
 }

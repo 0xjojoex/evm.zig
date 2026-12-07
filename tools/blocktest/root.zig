@@ -62,6 +62,7 @@ pub const Session = struct {
         }
         const fork = self.network.forkAt(try blockTimestamp(self.allocator, source, entry));
         // The fork block is the first block past the boundary: its parent ran the earlier fork.
+        // Names, not revisions: a BPO fork keeps its parent's revision.
         const fork_block = !std.mem.eql(u8, self.network.forkAt(self.parent.timestamp).name, fork.name);
         return runBlock(trace, self.allocator, fork, fork_block, source, &self.fixture_object, entry, &self.store, &self.block_hashes, &self.parent, capture);
     }

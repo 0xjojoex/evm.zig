@@ -100,7 +100,8 @@ Releases follow [the release policy](https://github.com/0xjojoex/evm.zig/blob/ma
   `frame_transaction` points at the running frame transaction's
   `transaction.frames.Context`.
   `NativeContractLedger.init` takes whether state gas may spill into regular
-  gas, and `ValidationError` gains `type_6_tx_pre_fork` and the EEST-named
+  gas; existing callers pass `true`, the behaviour outside EIP-8141 frames.
+  `ValidationError` gains `type_6_tx_pre_fork` and the EEST-named
   `type_6_invalid_frame_format`, `type_6_invalid_signature` and
   `type_6_invalid_frame_execution` rejections.
 - On forks without frame transactions, a type-`0x06` transaction in a block

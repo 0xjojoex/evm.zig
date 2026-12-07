@@ -276,6 +276,9 @@ pub fn transactionView(tx: Transaction) TransactionView {
     };
 }
 
+/// The per-gas price a transaction pays. A frame transaction's price depends
+/// on its gas plan (`frames.Plan.gas_price`), which a view does not carry, so
+/// it is zero here.
 pub fn effectiveGasPrice(env: Env, view: TransactionView) u256 {
     return switch (view.kind) {
         .legacy, .access_list => view.fee.gas_price,
@@ -285,8 +288,7 @@ pub fn effectiveGasPrice(env: Env, view: TransactionView) u256 {
             const capped_priority = env.base_fee +| priority_fee;
             break :blk @min(max_fee, capped_priority);
         },
-        // GASPRICE of a frame transaction is `frames.Plan.gas_price`.
-        .frame => unreachable,
+        .frame => 0,
     };
 }
 
