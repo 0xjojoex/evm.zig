@@ -274,6 +274,16 @@ test "native KZG proof verification known answers" {
     const zero: [32]u8 = @splat(0);
     try std.testing.expectEqual(.ok, NativeBackend.kzgPointEvaluation(infinity, z, zero, infinity));
     try std.testing.expectEqual(.invalid, NativeBackend.kzgPointEvaluation(infinity, z, y, infinity));
+
+    // Constant polynomial 1: commitment G1, infinity proof, y = 1 at any z.
+    // A wrong y leaves only the commitment side of the check, and a
+    // non-infinity proof against C - [y]G1 = infinity only the proof side.
+    var g1: [48]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&g1, "97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb");
+    const one = @as([31]u8, @splat(0)) ++ [_]u8{0x01};
+    try std.testing.expectEqual(.ok, NativeBackend.kzgPointEvaluation(g1, z, one, infinity));
+    try std.testing.expectEqual(.invalid, NativeBackend.kzgPointEvaluation(g1, z, z, infinity));
+    try std.testing.expectEqual(.invalid, NativeBackend.kzgPointEvaluation(g1, zero, one, g1));
 }
 
 const ZkvmBackend = struct {

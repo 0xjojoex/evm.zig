@@ -2,6 +2,7 @@
 
 #include "blst.h"
 
+#include <pthread.h>
 #include <stdbool.h>
 #include <string.h>
 
@@ -39,11 +40,51 @@ static const uint8_t TAU_G2_Y_C1[48] = {
 /* Fr order is 255 bits; canonical scalars always fit. */
 #define KZG_SCALAR_BITS 255
 
+/* [y]G1 is the sum of [y_i][2^(32 i)]G1 over the eight 32-bit chunks y_i of
+ * y, from a fixed-base table with 6-bit windows. */
+#define G1_CHUNKS 8
+#define G1_CHUNK_BITS (256 / G1_CHUNKS)
+#define G1_WBITS 6
+
+/* Tables of the fixed points, built once on first use: the Miller loop lines
+ * of -G2 and [tau]G2, and the [y]G1 table. */
+static struct {
+    blst_fp6 neg_g2_lines[68];
+    blst_fp6 tau_g2_lines[68];
+    blst_p1_affine g1_table[G1_CHUNKS << (G1_WBITS - 1)];
+} tables;
+static pthread_once_t tables_once = PTHREAD_ONCE_INIT;
+
 static void tau_g2(blst_p2_affine *out) {
     blst_fp_from_bendian(&out->x.fp[0], TAU_G2_X_C0);
     blst_fp_from_bendian(&out->x.fp[1], TAU_G2_X_C1);
     blst_fp_from_bendian(&out->y.fp[0], TAU_G2_Y_C0);
     blst_fp_from_bendian(&out->y.fp[1], TAU_G2_Y_C1);
+}
+
+static void build_tables(void) {
+    blst_p2_affine q;
+    blst_p2_to_affine(&q, blst_p2_generator());
+    blst_fp_cneg(&q.y.fp[0], &q.y.fp[0], true);
+    blst_fp_cneg(&q.y.fp[1], &q.y.fp[1], true);
+    blst_precompute_lines(tables.neg_g2_lines, &q);
+    tau_g2(&q);
+    blst_precompute_lines(tables.tau_g2_lines, &q);
+
+    /* One row per call: blst builds rows it cannot convert in place in an
+     * alloca of 6 KB per row, 30 KB for all eight at once. */
+    blst_p1 p = *blst_p1_generator();
+    for (size_t i = 0; i < G1_CHUNKS; i++) {
+        blst_p1_affine point;
+        blst_p1_to_affine(&point, &p);
+        const blst_p1_affine *const point_ptr = &point;
+        blst_p1s_mult_wbits_precompute(&tables.g1_table[i << (G1_WBITS - 1)], G1_WBITS, &point_ptr, 1);
+        for (size_t j = 0; j < G1_CHUNK_BITS; j++) blst_p1_double(&p, &p);
+    }
+}
+
+static void ensure_tables(void) {
+    pthread_once(&tables_once, build_tables);
 }
 
 static bool decode_fr(blst_scalar *out, const uint8_t bytes[32]) {
@@ -57,8 +98,11 @@ static bool decode_g1(blst_p1_affine *out, const uint8_t bytes[48]) {
 }
 
 /* Verify p(z) == y for the polynomial committed to by `commitment`:
- * e(C - [y]G1, G2) == e(W, [tau]G2 - [z]G2), checked as
- * e(-(C - [y]G1), G2) * e(W, [tau]G2 - [z]G2) == 1. */
+ * e(C - [y]G1, G2) == e(W, [tau]G2 - [z]G2). By bilinearity
+ * e(W, -[z]G2) == e([z]W, -G2), so this is checked as
+ * e(C - [y]G1 + [z]W, -G2) * e(W, [tau]G2) == 1: both G2 points are fixed,
+ * so their Miller loop lines are precomputed, and every scalar multiplication
+ * is in G1. */
 int evmz_kzg_verify_proof(
     const uint8_t commitment[48],
     const uint8_t z[32],
@@ -68,33 +112,35 @@ int evmz_kzg_verify_proof(
     blst_p1_affine c_affine, w_affine;
     if (!decode_fr(&z_scalar, z) || !decode_fr(&y_scalar, y)) return EVMZ_KZG_INVALID;
     if (!decode_g1(&c_affine, commitment) || !decode_g1(&w_affine, proof)) return EVMZ_KZG_INVALID;
+    ensure_tables();
 
-    blst_p2 x_minus_z, z_g2;
-    blst_p2_mult(&z_g2, blst_p2_generator(), z_scalar.b, KZG_SCALAR_BITS);
-    blst_p2_cneg(&z_g2, true);
-    blst_p2_affine tau_affine;
-    tau_g2(&tau_affine);
-    blst_p2 tau;
-    blst_p2_from_affine(&tau, &tau_affine);
-    blst_p2_add_or_double(&x_minus_z, &tau, &z_g2);
-
-    blst_p1 p_minus_y, y_g1, c_proj;
-    blst_p1_mult(&y_g1, blst_p1_generator(), y_scalar.b, KZG_SCALAR_BITS);
+    blst_p1 lhs, y_g1, w, z_w;
+    const uint8_t *const y_chunks[2] = {y_scalar.b, NULL};
+    blst_p1s_mult_wbits(&y_g1, tables.g1_table, G1_WBITS, G1_CHUNKS, y_chunks, G1_CHUNK_BITS, NULL);
     blst_p1_cneg(&y_g1, true);
-    blst_p1_from_affine(&c_proj, &c_affine);
-    blst_p1_add_or_double(&p_minus_y, &c_proj, &y_g1);
-    blst_p1_cneg(&p_minus_y, true);
+    blst_p1_add_or_double_affine(&lhs, &y_g1, &c_affine);
+    blst_p1_from_affine(&w, &w_affine);
+    blst_p1_mult(&z_w, &w, z_scalar.b, KZG_SCALAR_BITS);
+    blst_p1_add_or_double(&lhs, &lhs, &z_w);
 
+    /* A point at infinity pairs to one, and the line evaluations do not
+     * special-case it, so its pair is left out. */
     blst_p1_affine lhs_affine;
-    blst_p1_to_affine(&lhs_affine, &p_minus_y);
-    blst_p2_affine x_minus_z_affine, g2_gen_affine;
-    blst_p2_to_affine(&x_minus_z_affine, &x_minus_z);
-    blst_p2_to_affine(&g2_gen_affine, blst_p2_generator());
+    blst_p1_to_affine(&lhs_affine, &lhs);
+    const bool lhs_inf = blst_p1_affine_is_inf(&lhs_affine);
+    const bool w_inf = blst_p1_affine_is_inf(&w_affine);
+    if (lhs_inf && w_inf) return EVMZ_KZG_OK;
 
-    blst_fp12 lhs_loop, rhs_loop, product, result;
-    blst_miller_loop(&lhs_loop, &g2_gen_affine, &lhs_affine);
-    blst_miller_loop(&rhs_loop, &x_minus_z_affine, &w_affine);
-    blst_fp12_mul(&product, &lhs_loop, &rhs_loop);
-    blst_final_exp(&result, &product);
+    blst_fp12 loop, w_loop, result;
+    if (lhs_inf) {
+        blst_miller_loop_lines(&loop, tables.tau_g2_lines, &w_affine);
+    } else {
+        blst_miller_loop_lines(&loop, tables.neg_g2_lines, &lhs_affine);
+        if (!w_inf) {
+            blst_miller_loop_lines(&w_loop, tables.tau_g2_lines, &w_affine);
+            blst_fp12_mul(&loop, &loop, &w_loop);
+        }
+    }
+    blst_final_exp(&result, &loop);
     return blst_fp12_is_one(&result) ? EVMZ_KZG_OK : EVMZ_KZG_INVALID;
 }
