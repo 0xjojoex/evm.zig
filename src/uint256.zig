@@ -78,7 +78,7 @@ pub fn sdiv(a: u256, b: u256) u256 {
 
     const ia: i256 = @bitCast(a);
     const ib: i256 = @bitCast(b);
-    const quotient = div(signedMagnitude(ia), signedMagnitude(ib));
+    const quotient = @call(.always_inline, div, .{ signedMagnitude(ia), signedMagnitude(ib) });
     return if ((ia < 0) != (ib < 0)) 0 -% quotient else quotient;
 }
 
@@ -87,7 +87,7 @@ pub fn smod(a: u256, b: u256) u256 {
 
     const ia: i256 = @bitCast(a);
     const ib: i256 = @bitCast(b);
-    const remainder = mod(signedMagnitude(ia), signedMagnitude(ib));
+    const remainder = @call(.always_inline, mod, .{ signedMagnitude(ia), signedMagnitude(ib) });
     return if (ia < 0) 0 -% remainder else remainder;
 }
 
@@ -368,7 +368,32 @@ fn mulFull4(out: *Word8, lhs: *const Word4, rhs: *const Word4) void {
     }
 }
 
-fn div128by64(n_hi: u64, n_lo: u64, denominator: u64) struct { q: u64, r: u64 } {
+const QuotientRemainder = struct { q: u64, r: u64 };
+
+/// Divide `n_hi:n_lo` by `denominator`. Asserts `n_hi < denominator`, so the
+/// quotient fits one limb.
+inline fn div128by64(n_hi: u64, n_lo: u64, denominator: u64) QuotientRemainder {
+    std.debug.assert(n_hi < denominator);
+    if (comptime builtin.cpu.arch == .x86_64) {
+        if (!@inComptime()) {
+            // x86-64 divides 128 bits by 64 in one instruction. It faults when the
+            // quotient overflows, which the assertion above rules out.
+            var remainder: u64 = undefined;
+            const quotient = asm ("divq %[denominator]"
+                : [quotient] "={rax}" (-> u64),
+                  [remainder] "={rdx}" (remainder),
+                : [n_lo] "{rax}" (n_lo),
+                  [n_hi] "{rdx}" (n_hi),
+                  [denominator] "r" (denominator),
+                : .{ .cc = true });
+            return .{ .q = quotient, .r = remainder };
+        }
+    }
+    return div128by64Portable(n_hi, n_lo, denominator);
+}
+
+/// `div128by64` from 64-by-32-bit steps, for targets with no 128-by-64-bit divide.
+fn div128by64Portable(n_hi: u64, n_lo: u64, denominator: u64) QuotientRemainder {
     const base: u64 = 1 << 32;
     const shift: u6 = @intCast(@clz(denominator));
     const v = denominator << shift;
@@ -566,22 +591,35 @@ fn mod8By4Knuth(out: *Word4, numerator: *const Word8, modulo: *const Word4) void
     modNxMKnuth(out, numerator, modulo, numerator_len, divisor_len);
 }
 
-inline fn divModSingleLimb(out_q: *Word4, out_r: *Word4, numerator: *const Word4, numerator_len: usize, divisor: u64) void {
-    clearLimbs(4, out_q);
-
-    var rem: u64 = 0;
-    var i = numerator_len;
-    while (i != 0) {
-        i -= 1;
-        const result = div128by64(rem, numerator[i], divisor);
-        out_q[i] = result.q;
-        rem = result.r;
+/// One step of dividing by the single limb `divisor`, most significant limb
+/// first: divides `remainder:limb`, keeps the new remainder, and returns the
+/// quotient limb. Asserts `remainder.* < divisor`.
+inline fn divLimbStep(remainder: *u64, limb: u64, divisor: u64, comptime last: bool) u64 {
+    if (remainder.* == 0) {
+        // A limb below the divisor is its own remainder, which also passes
+        // over leading zero limbs. The last limb has no later step to save,
+        // and guessing wrong there costs more than its one-limb division.
+        if (!last and limb < divisor) {
+            remainder.* = limb;
+            return 0;
+        }
+        remainder.* = limb % divisor;
+        return limb / divisor;
     }
+    const result = div128by64(remainder.*, limb, divisor);
+    remainder.* = result.r;
+    return result.q;
+}
 
-    out_r[0] = rem;
-    out_r[1] = 0;
-    out_r[2] = 0;
-    out_r[3] = 0;
+/// Asserts `divisor != 0`.
+inline fn divModSingleLimb(out_q: *Word4, out_r: *Word4, numerator: *const Word4, divisor: u64) void {
+    var rem: u64 = 0;
+    comptime var i = 4;
+    inline while (i != 0) {
+        i -= 1;
+        out_q[i] = divLimbStep(&rem, numerator[i], divisor, i == 0);
+    }
+    out_r.* = .{ rem, 0, 0, 0 };
 }
 
 inline fn divMulSubAt(u: *Word5, divisor: *const Word4, divisor_len: usize, offset: usize, qhat: u64) bool {
@@ -719,31 +757,30 @@ inline fn divModNormalized(out_q: *Word4, out_r: *Word4, numerator: *const Word4
 }
 
 inline fn divModKnuth(out_q: *Word4, out_r: *Word4, numerator: *const Word4, divisor: *const Word4) void {
+    if (divisor[1] | divisor[2] | divisor[3] == 0) {
+        if (divisor[0] == 0) {
+            clearLimbs(4, out_q);
+            clearLimbs(4, out_r);
+            return;
+        }
+        // Fixed-point EVM arithmetic mostly divides by a one-limb scale, so
+        // this path stays inline in the callers.
+        return divModSingleLimb(out_q, out_r, numerator, divisor[0]);
+    }
+    divModMultiLimb(out_q, out_r, numerator, divisor);
+}
+
+/// Asserts that `divisor` has two or more limbs.
+inline fn divModMultiLimb(out_q: *Word4, out_r: *Word4, numerator: *const Word4, divisor: *const Word4) void {
     const divisor_len = countLimbs(4, divisor);
-    if (divisor_len == 0) {
-        clearLimbs(4, out_q);
-        clearLimbs(4, out_r);
-        return;
-    }
-
+    std.debug.assert(divisor_len >= 2);
     const numerator_len = countLimbs(4, numerator);
-    if (numerator_len == 0) {
-        clearLimbs(4, out_q);
-        clearLimbs(4, out_r);
-        return;
-    }
-
     if (ltPrefix(4, numerator, numerator_len, divisor, divisor_len)) {
         clearLimbs(4, out_q);
-        inline for (0..4) |i| out_r[i] = numerator[i];
+        out_r.* = numerator.*;
         return;
     }
-
-    if (divisor_len == 1) {
-        divModSingleLimb(out_q, out_r, numerator, numerator_len, divisor[0]);
-    } else {
-        divModNormalized(out_q, out_r, numerator, numerator_len, divisor, divisor_len);
-    }
+    divModNormalized(out_q, out_r, numerator, numerator_len, divisor, divisor_len);
 }
 
 inline fn divKnuth(value: u256, denominator: u256) u256 {
@@ -915,6 +952,19 @@ test "limb div and mod cover branch edge vectors" {
 
     for (cases) |case| {
         try expectDivModMatchesBuiltin(case.numerator, case.denominator);
+    }
+}
+
+test "div and mod by one limb match builtin arithmetic at every numerator length" {
+    const divisors = [_]u64{ 3, 1_000_000, 1_000_000_000_000_000_000, 0x8000_0000_0000_0001, std.math.maxInt(u64) };
+    // Zero, below, equal to, and above the divisors: every limb can start,
+    // continue, or exactly end a remainder.
+    const limbs = [_]u64{ 0, 1, 999_999, 1_000_000, 0x8000_0000_0000_0001, std.math.maxInt(u64) };
+    for (divisors) |divisor| {
+        for (limbs) |limb3| for (limbs) |limb2| for (limbs) |limb1| for (limbs) |limb0| {
+            const numerator = fromLimbs(&.{ limb0, limb1, limb2, limb3 });
+            try expectDivModMatchesBuiltin(numerator, divisor);
+        };
     }
 }
 

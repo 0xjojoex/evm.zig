@@ -28,6 +28,44 @@ inline fn storeWord(slot: *u256, value: u256) void {
     }
 }
 
+/// Whether a 32-byte word is byte-swapped in one vector register. x86_64 needs
+/// the SSSE3 byte shuffle for that; without it the swap stays in general
+/// registers.
+const swap_word_in_vector = @import("builtin").cpu.arch == .x86_64 and
+    std.Target.x86.featureSetHas(@import("builtin").cpu.features, .ssse3);
+
+/// Read the big-endian word at `bytes` into a stack slot. On x86_64 it leaves
+/// as one 32-byte store, for the reason given at `storeWord`.
+inline fn storeWordFromBytes(slot: *u256, bytes: *const [32]u8) void {
+    if (comptime swap_word_in_vector) {
+        const wire: @Vector(32, u8) = bytes.*;
+        const vector: *align(1) volatile @Vector(32, u8) = @ptrCast(slot);
+        vector.* = std.simd.reverseOrder(wire);
+    } else {
+        storeWord(slot, uint256.fromBytes32(bytes));
+    }
+}
+
+/// Read the memory word at `offset` into a stack slot. Asserts that the word
+/// lies inside `items`.
+inline fn loadMemoryWord(items: []const u8, offset: usize, slot: *u256) void {
+    if (comptime @import("builtin").cpu.arch != .x86_64) return Memory.readWordInto(items, offset, slot);
+    std.debug.assert(offset + 32 <= items.len);
+    storeWordFromBytes(slot, items[offset..][0..32]);
+}
+
+/// Write a stack slot to the memory word at `offset`. With a vector byte swap
+/// the word leaves as one 32-byte store, so a `loadMemoryWord` of the same
+/// offset right after it forwards from that store. Asserts that the word lies
+/// inside `items`.
+inline fn storeMemoryWord(items: []u8, offset: usize, slot: *const u256) void {
+    if (comptime !swap_word_in_vector) return Memory.writeWordFrom(items, offset, slot);
+    std.debug.assert(offset + 32 <= items.len);
+    const word: @Vector(32, u8) = @bitCast(slot.*);
+    const vector: *align(1) volatile @Vector(32, u8) = @ptrCast(items[offset..][0..32]);
+    vector.* = std.simd.reverseOrder(word);
+}
+
 const handler_cc: std.lang.CallingConvention = switch (@import("builtin").cpu.arch) {
     // No callee-saved registers: a handler that needs scratch registers does not
     // push and pop them on every opcode. Every handler in a tail chain shares it.
@@ -238,8 +276,12 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
                 return (@intFromPtr(sp) - @intFromPtr(self.stack_base)) / @sizeOf(u256);
             }
 
+            /// Lowers the stack pointer by `needed` words and compares that
+            /// against the base. Measuring the depth first costs every
+            /// stack-reading opcode one more instruction on x86_64. Asserts
+            /// that `needed` words fit below the address of `sp`.
             inline fn hasStack(self: *const Context, sp: [*]u256, needed: usize) bool {
-                return (@intFromPtr(sp) - @intFromPtr(self.stack_base)) >= needed * @sizeOf(u256);
+                return @intFromPtr(sp) - needed * @sizeOf(u256) >= @intFromPtr(self.stack_base);
             }
 
             inline fn stackSlice(self: *const Context, sp: [*]u256) []const u256 {
@@ -577,13 +619,37 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
             return @call(.always_tail, dispatch.entries[ip[0]], .{ ip + 1, sp, gas, ctx, dispatch });
         }
 
+        /// Whether a subtraction's borrow is a branch condition for free. It is
+        /// where the subtraction sets a carry flag. RISC-V has no flags, so the
+        /// borrow costs a register copy there and comparing first is shorter.
+        const charge_by_borrow = switch (@import("builtin").cpu.arch) {
+            .x86_64, .aarch64 => true,
+            else => false,
+        };
+
+        /// Asserts that `gas` and `cost` are not negative.
         inline fn chargeGas(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, cost: i64) ?i64 {
-            if (cost > gas) {
+            std.debug.assert(gas >= 0 and cost >= 0);
+            if (comptime !charge_by_borrow) {
+                if (cost > gas) {
+                    @branchHint(.unlikely);
+                    _ = ctx.finish(ip, sp, gas, .out_of_gas);
+                    return null;
+                }
+                return gas - cost;
+            }
+            // Subtract first and branch on the borrow: comparing first costs every
+            // opcode a second instruction. Neither operand is negative, so the
+            // unsigned borrow is exactly `cost > gas`.
+            const next_gas, const borrow = @subWithOverflow(@as(u64, @intCast(gas)), @as(u64, @intCast(cost)));
+            if (borrow != 0) {
                 @branchHint(.unlikely);
-                _ = ctx.finish(ip, sp, gas, .out_of_gas);
+                // An out-of-gas halt zeroes the frame's gas, so the gas left
+                // before the charge is not kept alive for this path.
+                _ = ctx.finish(ip, sp, 0, .out_of_gas);
                 return null;
             }
-            return gas - cost;
+            return @bitCast(next_gas);
         }
 
         inline fn halt(ctx: *Context, ip: [*]const u8, sp: [*]u256, gas: i64, reason: Interpreter.FrameHalt) TailStatus {
@@ -640,7 +706,7 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
                 return .thrown;
             };
             const loaded = value orelse return ctx.finish(ip, key_slot, ctx.frame.gas_left, .done);
-            key_slot[0] = loaded;
+            storeWord(&key_slot[0], loaded);
             return tailNext(ip, sp, ctx.frame.gas_left, ctx, dispatch);
         }
 
@@ -667,7 +733,7 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
                 recordError(ctx, ip, slot, gas, err);
                 return .thrown;
             };
-            slot[0] = value;
+            storeWord(&slot[0], value);
             return tailNext(ip, sp, gas, ctx, dispatch);
         }
 
@@ -710,7 +776,7 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
             const byte_gas = spec.instruction.exp_byte_gas;
             const dynamic_gas = byte_gas * uint256.countSignificantBytesSize(exponent);
             const final_gas = chargeGas(ip, nsp - 1, gas, ctx, dynamic_gas) orelse return .out_of_gas;
-            (nsp - 1)[0] = @call(.always_inline, uint256.wrapExp, .{ base, exponent });
+            storeWord(&(nsp - 1)[0], @call(.always_inline, uint256.wrapExp, .{ base, exponent }));
             return tailNext(ip, nsp, final_gas, ctx, dispatch);
         }
 
@@ -770,14 +836,14 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
             return struct {
                 fn run(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
                     if (sp == ctx.stack_limit) return halt(ctx, ip, sp, gas, .stack_overflow);
-                    sp[0] = switch (value) {
+                    storeWord(&sp[0], switch (value) {
                         .address => ctx.frame.msg.recipient.toU256(),
                         .caller => ctx.frame.msg.sender.toU256(),
                         .call_value => ctx.frame.msg.value,
                         .calldata_size => @intCast(ctx.frame.msg.input_data.len),
                         .code_size => @intCast(ctx.frame.code.len),
                         .return_data_size => @intCast(ctx.frame.return_data.len),
-                    };
+                    });
                     return tailNext(ip, sp + 1, gas, ctx, dispatch);
                 }
             };
@@ -788,7 +854,7 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
                 fn run(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
                     if (sp == ctx.stack_limit) return halt(ctx, ip, sp, gas, .stack_overflow);
                     const execution_context = ctx.frame.execution_context;
-                    sp[0] = switch (value) {
+                    storeWord(&sp[0], switch (value) {
                         .origin => execution_context.transaction.origin.toU256(),
                         .gas_price => execution_context.transaction.gas_price,
                         .base_fee => execution_context.block.base_fee,
@@ -800,7 +866,7 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
                         .gas_limit => execution_context.block.gas_limit,
                         .chain_id => execution_context.chain.chain_id,
                         .blob_base_fee => execution_context.block.blob_base_fee,
-                    };
+                    });
                     return tailNext(ip, sp + 1, gas, ctx, dispatch);
                 }
             };
@@ -815,7 +881,7 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
                             recordError(ctx, ip, sp, gas, err);
                             return .thrown;
                         };
-                        sp[0] = result;
+                        storeWord(&sp[0], result);
                         return tailNext(ip, sp + 1, gas, ctx, dispatch);
                     }
 
@@ -831,7 +897,7 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
                         recordError(ctx, ip, slot, ctx.frame.gas_left, err);
                         return .thrown;
                     };
-                    slot[0] = result orelse return ctx.finish(ip, slot, ctx.frame.gas_left, .done);
+                    storeWord(&slot[0], result orelse return ctx.finish(ip, slot, ctx.frame.gas_left, .done));
                     return tailNext(ip, sp, ctx.frame.gas_left, ctx, dispatch);
                 }
             };
@@ -881,13 +947,13 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
             const execution_context = ctx.frame.execution_context;
             const current_number: u256 = execution_context.block.number;
             const oldest_hashable = if (current_number > 256) current_number - 256 else 0;
-            slot[0] = if (slot[0] < current_number and slot[0] >= oldest_hashable)
+            storeWord(&slot[0], if (slot[0] < current_number and slot[0] >= oldest_hashable)
                 ctx.frame.host.getBlockHash(slot[0]) catch |err| {
                     recordError(ctx, ip, sp, gas, err);
                     return .thrown;
                 }
             else
-                0;
+                0);
             return tailNext(ip, sp, gas, ctx, dispatch);
         }
 
@@ -895,10 +961,10 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
             const slot = sp - 1;
             const execution_context = ctx.frame.execution_context;
             const index = std.math.cast(usize, slot[0]);
-            slot[0] = if (index) |i|
+            storeWord(&slot[0], if (index) |i|
                 if (i < execution_context.transaction.blob_hashes.len) execution_context.transaction.blob_hashes[i] else 0
             else
-                0;
+                0);
             return tailNext(ip, sp, gas, ctx, dispatch);
         }
 
@@ -1180,19 +1246,19 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
 
         fn tailPc(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
             if (sp == ctx.stack_limit) return halt(ctx, ip, sp, gas, .stack_overflow);
-            sp[0] = ctx.pcOf(ip) - 1;
+            storeWord(&sp[0], ctx.pcOf(ip) - 1);
             return tailNext(ip, sp + 1, gas, ctx, dispatch);
         }
 
         fn tailMsize(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
             if (sp == ctx.stack_limit) return halt(ctx, ip, sp, gas, .stack_overflow);
-            sp[0] = ctx.mem_len;
+            storeWord(&sp[0], ctx.mem_len);
             return tailNext(ip, sp + 1, gas, ctx, dispatch);
         }
 
         fn tailGas(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
             if (sp == ctx.stack_limit) return halt(ctx, ip, sp, gas, .stack_overflow);
-            sp[0] = @intCast(gas);
+            storeWord(&sp[0], @intCast(gas));
             return tailNext(ip, sp + 1, gas, ctx, dispatch);
         }
 
@@ -1205,21 +1271,36 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
             var buffer: [32]u8 = @splat(0);
             if (std.math.cast(usize, offset_word)) |offset| {
                 const input = ctx.frame.msg.input_data;
+                if (input.len >= 32 and offset <= input.len - 32) {
+                    // A whole word of calldata needs no zero-padded copy.
+                    storeWordFromBytes(&(sp - 1)[0], input[offset..][0..32]);
+                    return tailNext(ip, sp, gas, ctx, dispatch);
+                }
                 if (offset < input.len) {
                     const source = input[offset..];
                     const available = @min(buffer.len, source.len);
                     @memcpy(buffer[0..available], source[0..available]);
                 }
             }
-            (sp - 1)[0] = evmz.uint256.fromBytes32(&buffer);
+            storeWord(&(sp - 1)[0], evmz.uint256.fromBytes32(&buffer));
             return tailNext(ip, sp, gas, ctx, dispatch);
         }
 
         fn tailMload(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
             const offset = wordToUsizeOrOog((sp - 1)[0], ip, sp, gas, ctx) orelse return .done;
+            const memory_len = ctx.mem_len;
+            if (memory_len < 32 or offset > memory_len - 32)
+                return @call(.always_tail, tailMloadGrow, .{ ip, sp, gas, ctx, dispatch });
+            loadMemoryWord(ctx.mem(), offset, &(sp - 1)[0]);
+            return tailNext(ip, sp, gas, ctx, dispatch);
+        }
+
+        fn tailMloadGrow(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
+            @branchHint(.cold);
+            // The body validated the offset and admission already charged static gas.
+            const offset: usize = @truncate((sp - 1)[0]);
             const mem_gas = expandMemory(offset, 32, ip, sp, gas, ctx) orelse return memoryFailureStatus(ctx);
-            Memory.readWordInto(ctx.mem(), offset, &(sp - 1)[0]);
-            return tailNext(ip, sp, mem_gas, ctx, dispatch);
+            return @call(.always_tail, tailMload, .{ ip, sp, mem_gas, ctx, dispatch });
         }
 
         fn tailMstore(ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context, dispatch: *const DispatchTable) callconv(handler_cc) TailStatus {
@@ -1228,7 +1309,7 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
             if (memory_len < 32 or offset > memory_len - 32)
                 return @call(.always_tail, tailMstoreGrow, .{ ip, sp, gas, ctx, dispatch });
             const nsp = sp - 2;
-            Memory.writeWordFrom(ctx.mem(), offset, &nsp[0]);
+            storeMemoryWord(ctx.mem(), offset, &nsp[0]);
             return tailNext(ip, nsp, gas, ctx, dispatch);
         }
 
@@ -1263,7 +1344,14 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
             else
                 evmz.crypto.keccak256Into(input, &result);
             const nsp = sp - 1;
-            evmz.uint256.readAlignedBytes32Into(&result, &(nsp - 1)[0]);
+            if (comptime @import("builtin").cpu.arch == .x86_64) {
+                // The provider picks the widths the digest is written with, so
+                // it is read back as limbs, which forward from limb-sized or
+                // wider stores. Only the stack word leaves as one store.
+                storeWord(&(nsp - 1)[0], evmz.uint256.fromBytes32(&result));
+            } else {
+                evmz.uint256.readAlignedBytes32Into(&result, &(nsp - 1)[0]);
+            }
             return tailNext(ip, nsp, final_gas, ctx, dispatch);
         }
 
