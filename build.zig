@@ -98,6 +98,11 @@ pub fn build(b: *std.Build) void {
     ) orelse .auto;
     const native_keccak = resolveNativeKeccak(profile, target, requested_native_keccak);
     const pic = b.option(bool, "pic", "Build the public evmz module as position-independent code") orelse false;
+    const mcl_jit = b.option(
+        bool,
+        "mcl-jit",
+        "Use mcl's JIT for BN254 on x86_64 targets with ADX and BMI2; the host must allow executable memory",
+    ) orelse false;
     const evmz_build = EvmzBuildConfig{
         .profile = profile,
         .native_keccak = native_keccak,
@@ -256,6 +261,7 @@ pub fn build(b: *std.Build) void {
         target,
         optimize,
         if (pic) true else null,
+        mcl_jit,
     ) orelse return;
     addPrecompileNative(b, native_evmz_mod, native_precompile_deps);
     addNativeKeccak(native_evmz_mod, xkcp_object);
@@ -1752,6 +1758,7 @@ fn nativePrecompileDeps(
     target: std.Build.ResolvedTarget,
     optimize: std.lang.Optimize,
     pic: ?bool,
+    mcl_jit: bool,
 ) ?NativePrecompileDeps {
     const blst_dep = b.lazyDependency("blst", .{ .target = target, .optimize = optimize }) orelse return null;
     const mcl_dep = b.lazyDependency("mcl", .{}) orelse return null;
@@ -1770,7 +1777,7 @@ fn nativePrecompileDeps(
     translator.addIncludePath(blst_dep.path("bindings"));
     return .{
         .bindings = translator.mod,
-        .object = buildNativePrecompileObject(b, target, optimize, blst_dep, mcl_dep, pic),
+        .object = buildNativePrecompileObject(b, target, optimize, blst_dep, mcl_dep, pic, mcl_jit),
         .blst_lib = buildBlstLibrary(b, target, optimize, blst_dep, pic),
     };
 }
@@ -2148,8 +2155,9 @@ fn buildNativePrecompileObject(
     blst_dep: *std.Build.Dependency,
     mcl_dep: *std.Build.Dependency,
     pic: ?bool,
+    mcl_jit_requested: bool,
 ) *std.Build.Step.Compile {
-    const mcl_flags = &[_][]const u8{
+    const mcl_common_flags = [_][]const u8{
         "-std=c++20",
         "-Wall",
         "-Wextra",
@@ -2161,8 +2169,24 @@ fn buildNativePrecompileObject(
         "-DMCL_BINT_ASM=1",
         "-DMCL_BINT_ASM_X64=0",
         "-DMCL_MSM=0",
-        "-DMCL_DONT_USE_XBYAK",
     };
+    // mcl's xbyak JIT generates mulx/adcx/adox field arithmetic at init, about
+    // a fifth faster than the LLVM backend. On a CPU without ADX it generates
+    // nothing and leaves mcl slower than the LLVM backend, so `-Dmcl-jit` takes
+    // effect only when the target guarantees ADX and BMI2. It is off by default
+    // because the JIT needs writable-then-executable memory: mcl falls back to
+    // the LLVM backend only when mmap or mprotect fails with EPERM. A seccomp
+    // policy that kills on mprotect(PROT_EXEC) kills the process, and an
+    // ENOMEM from the JIT's mmap or a failing mprotect(READ|EXEC) after its
+    // probe crashes it.
+    const target_info = target.result;
+    const mcl_jit = mcl_jit_requested and target_info.cpu.arch == .x86_64 and
+        target_info.os.tag != .windows and
+        target_info.cpu.has(.x86, .adx) and target_info.cpu.has(.x86, .bmi2);
+    const mcl_flags: []const []const u8 = if (mcl_jit)
+        &mcl_common_flags
+    else
+        &(mcl_common_flags ++ [_][]const u8{"-DMCL_DONT_USE_XBYAK"});
     const c_flags = &[_][]const u8{
         "-Wall",
         "-Wextra",
