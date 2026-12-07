@@ -286,6 +286,58 @@ test "native KZG proof verification known answers" {
     try std.testing.expectEqual(.invalid, NativeBackend.kzgPointEvaluation(g1, zero, one, g1));
 }
 
+test "native BN254 pairing rejects G2 points outside the subgroup" {
+    if (build_options.profile != .native) return error.SkipZigTest;
+
+    // The twist group has order r(2p - r), with cofactor
+    // 2p - r = 10069 * 5864401 * 1875725156269 * a 54-digit prime. One point of
+    // each prime order and one of order 10069 r, so a check that only
+    // multiplies by part of the cofactor or by r fails here. EIP-197
+    // encoding: x.im, x.re, y.im, y.re.
+    const outside_points = [_]*const [256]u8{
+        // Order 10069.
+        "1feb4c0c1659105cf6447a839df61ed7faee8a51a97ff62a965d09a14ab34220" ++
+            "2755a549c5f847d7fe2ce75423b7b1cddea223d967422640429056f70a713903" ++
+            "2d95fbb46d4edb9e8dbc15db1381c61dd3b7f646c94dbd2e630f274d1ac55fd1" ++
+            "061b938fd99e298b217a61e06cfa223aa0273f99d0c85a180d036a6ec4d3d114",
+        // Order 10069 r.
+        "2531ba03743944b6c8d8c6945499f84b3025c75485b36ba29d1938dee5b023e6" ++
+            "0228468594c8a2b6f01cc6b923eb9e4188eb55f2aef8706ee8b0786794b4f401" ++
+            "2f00623a637c9865a5849ed0399e2a1714e3dd94e152f4217fddc453b8767075" ++
+            "169442aca629edd09d681c8a4e0b18bd11a5211ac226ac1f246f535f6e1ea6db",
+        // Order 5864401.
+        "1ed8736bc9688961b29cd1509cb7b8c7c01929ae92aede6ec4bd26c204d1e282" ++
+            "1aa2fc50565b54cbe2529347b91f0a208b204d945161c533f2cfa270536b5364" ++
+            "2ca1196204a3338cfa8d14b42b9c9659e930ece4afcd5b8152e52afab1685af1" ++
+            "1dc14ebd58dd1be06ef2c4282989cb24ec6e711b292f19bb8a9a0132f61f3861",
+        // Order 1875725156269.
+        "139152a0ece5a5b89217b90b88ed59d2d5bb15a5e93308126bbbfaed22b77697" ++
+            "008087f02fa8eeae7061d0c4d9dfedbb065a0c7f54d796b4533ae8239f9b3cf1" ++
+            "2c0cf933ed3066da8a52fa3891f9625080585ca3b4376b2229bd432f94336be8" ++
+            "10169434d7f8f6e78aeb1a17c72eed897df0b158e8516b0d6853ccd2bbc76a9f",
+        // Order 197620364512881247228717050342013327560683201906968909.
+        "240cc67994ee0a6169409a69567fb9f2637ab43eab3e77aae3c96aed8d5173b4" ++
+            "14dbaa2819e42094392dd2c72e720cec7ebdfb4df8e9ee1f5abb85067320bdfa" ++
+            "2684dfaa827542f09fad9b294767244bb0f354d2e27e93e33450085173c35249" ++
+            "2eef2a4c53d155dc00f6256271c7cd9e65280e793644f53d7c42c36418c683c1",
+    };
+    const generator = "198e9393920d483a7260bfb731fb5d25f1aa493335a9e71297e485b7aef312c2" ++
+        "1800deef121f1e76426a00665e5c4479674322d4f75edadd46debd5cd992f6ed" ++
+        "090689d0585ff075ec9e99ad690c3395bc4b313370b38ef355acdadcd122975b" ++
+        "12c85ea5db8c6deb4aab71808dcb408fe3d1e7690c43d37b4ce6cc0166fa7daa";
+
+    // Each pair is (G1 infinity, Q): the pairing is one whenever Q is valid.
+    var input: [192]u8 = @splat(0);
+    var output: [32]u8 = undefined;
+    _ = try std.fmt.hexToBytes(input[64..], generator);
+    try std.testing.expectEqual(.ok, try NativeBackend.bn254Pairing(std.testing.allocator, &input, &output));
+    try std.testing.expectEqual(1, output[31]);
+    for (outside_points) |point| {
+        _ = try std.fmt.hexToBytes(input[64..], point);
+        try std.testing.expectEqual(.invalid, try NativeBackend.bn254Pairing(std.testing.allocator, &input, &output));
+    }
+}
+
 const ZkvmBackend = struct {
     fn ripemd160(input: []const u8, output: *[32]u8) Status {
         var digest: zkvm.Ripemd160Hash = undefined;

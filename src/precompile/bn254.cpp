@@ -1,6 +1,7 @@
 #include "bn254.h"
 
 #include <mcl/bn_c256.h>
+#include <mcl/bn.hpp>
 
 #include <algorithm>
 #include <array>
@@ -49,6 +50,31 @@ bool g1_deserialize(mclBnG1* out, const uint8_t* input, size_t input_size, size_
     return mclBnG1_isValid(out) != 0;
 }
 
+/*
+ * P is in the r-torsion subgroup iff [x + 1]P + psi([x]P) + psi^2([x]P) ==
+ * psi^3([2x]P), for the BN parameter x (El Housni, Guillevic, Piellard,
+ * ePrint 2022/348, sections 3 and 5.1). This is a 63-bit multiplication and
+ * three endomorphisms, where mcl's default check multiplies by the 254-bit r.
+ * mcl::Frobenius on G2 is psi. mulGeneric, unlike G2::mul, does not split the
+ * scalar with GLV, which is only valid for points already in the subgroup.
+ * ensure_init installs it as mcl's G2 order check, so every G2 validation
+ * mcl performs uses it.
+ */
+bool g2_in_subgroup(const mcl::G2& p)
+{
+    static const mpz_class bn_x("4965661367192848881");
+    mcl::G2 xp, psi1, psi2, psi3, lhs, rhs;
+    mcl::G2::mulGeneric(xp, p, bn_x);
+    mcl::Frobenius(psi1, xp);
+    mcl::Frobenius(psi2, psi1);
+    mcl::Frobenius(psi3, psi2);
+    mcl::G2::dbl(rhs, psi3);
+    mcl::G2::add(lhs, xp, p);
+    lhs += psi1;
+    lhs += psi2;
+    return lhs == rhs;
+}
+
 bool g2_deserialize(mclBnG2* out, const uint8_t* input) noexcept
 {
     if (is_all_zero(std::span<const uint8_t>{input, 128}))
@@ -64,6 +90,7 @@ bool g2_deserialize(mclBnG2* out, const uint8_t* input) noexcept
 
     mclBnFp_setInt32(&out->z.d[0], 1);
     mclBnFp_clear(&out->z.d[1]);
+    // Checks the curve equation, then the subgroup with g2_in_subgroup.
     return mclBnG2_isValid(out) != 0;
 }
 
@@ -91,7 +118,12 @@ bool g1_serialize(uint8_t output[64], mclBnG1* point) noexcept
 
 bool ensure_init() noexcept
 {
-    static const int init_status = mclBn_init(MCL_BN_SNARK1, MCLBN_COMPILED_TIME_VAR);
+    static const int init_status = [] {
+        const int status = mclBn_init(MCL_BN_SNARK1, MCLBN_COMPILED_TIME_VAR);
+        // mcl keeps verifying G2 orders, with the endomorphism test.
+        mcl::G2::setVerifyOrderFunc(g2_in_subgroup);
+        return status;
+    }();
     return init_status == 0;
 }
 }  // namespace
