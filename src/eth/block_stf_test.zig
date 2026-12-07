@@ -1188,6 +1188,142 @@ test "BlockSTF reports root mismatches and invalid witness" {
     try std.testing.expectEqual(@as(?usize, 0), invalid.tx_index);
 }
 
+test "BlockSTF reports a missing deletion sibling as invalid witness, not a root mismatch" {
+    // A proof-built witness (`eth_getProof`) carries every path a block
+    // reads, but not the sibling a deletion needs when a branch collapses.
+    // That gap must end as `invalid_witness`, never as `state_root_mismatch`.
+    const Stf = t.BlockStf(.latest).?;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+
+    const sender = address.addr(0x1100);
+    const sender_key = trie.hashedAddressKey(sender);
+    const sender_balance: u256 = 1_000_000;
+    const genesis_node = try testLeafNode(
+        scratch,
+        &sender_key,
+        try trie.accountValueFrom(scratch, .{ .balance = sender_balance }),
+    );
+    const genesis_root = crypto.keccak256(genesis_node);
+    const genesis_nodes = [_][]const u8{genesis_node};
+
+    // Runtime: clear slot 0. Init: slot 0 = 1, slot 1 = 2, return runtime.
+    const runtime = [_]u8{ 0x60, 0x00, 0x60, 0x00, 0x55, 0x00 };
+    const init_code = [_]u8{
+        0x60, 0x01, 0x60, 0x00, 0x55, // SSTORE(0, 1)
+        0x60, 0x02, 0x60, 0x01, 0x55, // SSTORE(1, 2)
+        0x60, runtime.len, 0x60, 22, 0x60, 0x00, 0x39, // CODECOPY(0, 22, len)
+        0x60, runtime.len, 0x60, 0x00, 0xf3, // RETURN(0, len)
+    } ++ runtime;
+    const contract = address.create(sender, 0);
+    const env: vm.Env = .{ .gas_limit = 10_000_000 };
+
+    // Block 1 deploys the contract; its committed nodes are the full
+    // post-state witness, including the two-leaf storage trie.
+    const deploy = [_]TransactionInput{.{
+        .tx = .{ .kind = .legacy, .sender = sender, .nonce = 0, .gas_limit = 1_000_000 },
+        .encoded = "deploy",
+    }};
+    var deploy_tx = deploy;
+    deploy_tx[0].tx.input = &init_code;
+    const deploy_root = try trie.transactionRoot(scratch, &.{"deploy"});
+    const probe = try Stf.applyAssumeDecoded(scratch, .{
+        .env = env,
+        .state_backend = try Backend.fromWitness(scratch, genesis_root, &genesis_nodes, &.{}),
+        .transactions = &deploy_tx,
+        .root_checks = testRootChecks(trie.empty_root_hash, deploy_root, trie.empty_root_hash),
+    });
+    var commit_output: CommitOutput = .{};
+    defer commit_output.deinit();
+    const deployed = try Stf.applyAssumeDecoded(scratch, .{
+        .env = env,
+        .state_backend = try Backend.fromWitness(scratch, genesis_root, &genesis_nodes, &.{}),
+        .commit_output = &commit_output,
+        .transactions = &deploy_tx,
+        .root_checks = testRootChecks(probe.state_root, deploy_root, probe.receipts_root),
+    });
+    try std.testing.expectEqual(Status.valid, deployed.status);
+    const committed = &commit_output.nodes.?;
+
+    // Block 2 clears slot 0, so the storage branch collapses onto slot 1's
+    // leaf. The proof-shaped witness omits that leaf: block 2 never reads it.
+    const slot1_key = trie.hashedStorageKey(1);
+    var full: std.ArrayList([]const u8) = .empty;
+    var proof_shaped: std.ArrayList([]const u8) = .empty;
+    var omitted: usize = 0;
+    for (0..committed.len()) |index| {
+        const node = committed.at(index).bytes;
+        try full.append(scratch, node);
+        if (std.mem.indexOf(u8, node, slot1_key[1..]) != null) {
+            omitted += 1;
+        } else try proof_shaped.append(scratch, node);
+    }
+    try std.testing.expectEqual(@as(usize, 1), omitted);
+
+    const clear = [_]TransactionInput{.{
+        .tx = .{
+            .kind = .legacy,
+            .sender = sender,
+            .nonce = 1,
+            .to = contract,
+            .gas_limit = 100_000,
+        },
+        .encoded = "clear",
+    }};
+    const clear_root = try trie.transactionRoot(scratch, &.{"clear"});
+    const codes = [_][]const u8{&runtime};
+
+    // The post-state, derived independently: slot 1 alone in storage.
+    const slot1_pairs = [_]trie.Pair{.{
+        .key = &slot1_key,
+        .value = try trie.storageValue(scratch, 2),
+    }};
+    const contract_key = trie.hashedAddressKey(contract);
+    const post_pairs = [_]trie.Pair{
+        .{
+            .key = &sender_key,
+            .value = try trie.accountValueFrom(scratch, .{ .nonce = 2, .balance = sender_balance }),
+        },
+        .{
+            .key = &contract_key,
+            .value = try trie.accountValueFrom(scratch, .{
+                .nonce = 1,
+                .storage_root = try trie.root(scratch, &slot1_pairs),
+                .code_hash = crypto.keccak256(&runtime),
+            }),
+        },
+    };
+    const expected_root = try trie.root(scratch, &post_pairs);
+
+    // Control: with the sibling, the block reaches the expected root.
+    const complete = try Stf.applyAssumeDecoded(scratch, .{
+        .env = env,
+        .state_backend = try Backend.fromWitness(scratch, deployed.state_root, full.items, &codes),
+        .transactions = &clear,
+        .root_checks = testRootChecks(expected_root, clear_root, @as([32]u8, @splat(0xff))),
+    });
+    try std.testing.expectEqual(Status.receipts_root_mismatch, complete.status);
+    try std.testing.expectEqualSlices(u8, &expected_root, &complete.state_root);
+
+    // Without it, every claim would match, yet the root cannot be derived.
+    const gap = try Stf.applyAssumeDecoded(scratch, .{
+        .env = env,
+        .state_backend = try Backend.fromWitness(
+            scratch,
+            deployed.state_root,
+            proof_shaped.items,
+            &codes,
+        ),
+        .transactions = &clear,
+        .root_checks = testRootChecks(expected_root, clear_root, complete.receipts_root),
+    });
+    try std.testing.expectEqual(Status.invalid_witness, gap.status);
+    // Execution read everything it needed; the gap is at the root, so no
+    // transaction is blamed.
+    try std.testing.expectEqual(@as(?usize, null), gap.tx_index);
+}
+
 test "BlockSTF receipt ownership survives a later trace-consumer error" {
     const Latest = t.CaptureBlockStf(.latest).?;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
