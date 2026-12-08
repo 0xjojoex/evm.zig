@@ -112,6 +112,10 @@ pub const CodeRef = enum(u32) {
 /// `ref` is the producing code store's dense index when it has one; a lane
 /// that resolves code by hash alone leaves it `.missing`. Prepared-code
 /// caches can use it to avoid hash-table probes on repeated lookups.
+///
+/// `bytes` hash to `code_hash`: every producer authenticates them, and
+/// prepared-code backends rely on it instead of hashing again
+/// (`prepared_code.Backend.VTable.admit`).
 pub const CodeView = struct {
     code_hash: [32]u8,
     bytes: []const u8,

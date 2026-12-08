@@ -60,15 +60,34 @@ pub fn get(self: *InMemoryPreparedPool, code_hash: [32]u8) ?Bytecode.View {
     return bytecode.view();
 }
 
+/// Prepare and retain `raw_code` under `expected_hash`, rejecting bytes that
+/// do not hash to it.
 pub fn getOrPrepare(
     self: *InMemoryPreparedPool,
     expected_hash: [32]u8,
     raw_code: []const u8,
 ) !Bytecode.View {
     if (self.get(expected_hash)) |prepared| return prepared;
+    if (!crypto.digestEql(crypto.keccak256(raw_code), expected_hash)) return error.CodeHashMismatch;
+    return self.prepare(expected_hash, raw_code);
+}
 
-    const actual_hash = crypto.keccak256(raw_code);
-    if (!std.mem.eql(u8, &actual_hash, &expected_hash)) return error.CodeHashMismatch;
+/// `getOrPrepare` for bytes the caller already authenticated, such as a
+/// `state.CodeView`. Asserts that `raw_code` hashes to `code_hash`; only safe
+/// builds pay for the hash.
+pub fn getOrPrepareAssumeHashed(
+    self: *InMemoryPreparedPool,
+    code_hash: [32]u8,
+    raw_code: []const u8,
+) !Bytecode.View {
+    if (self.get(code_hash)) |prepared| return prepared;
+    if (std.debug.runtime_safety) {
+        std.debug.assert(crypto.digestEql(crypto.keccak256(raw_code), code_hash));
+    }
+    return self.prepare(code_hash, raw_code);
+}
+
+fn prepare(self: *InMemoryPreparedPool, code_hash: [32]u8, raw_code: []const u8) !Bytecode.View {
     const new_retained_code_bytes = std.math.add(
         usize,
         self.retained_code_bytes,
@@ -78,7 +97,7 @@ pub fn getOrPrepare(
     var bytecode = try Bytecode.init(self.allocator, raw_code);
     errdefer bytecode.deinit(self.allocator);
     const view = bytecode.view();
-    try self.entries.putNoClobber(expected_hash, bytecode);
+    try self.entries.putNoClobber(code_hash, bytecode);
     self.retained_code_bytes = new_retained_code_bytes;
     return view;
 }
@@ -125,7 +144,7 @@ fn backendLookup(ptr: *anyopaque, code_hash: [32]u8) !?Bytecode.View {
 
 fn backendAdmit(ptr: *anyopaque, code_hash: [32]u8, raw_code: []const u8) !?Bytecode.View {
     const self: *InMemoryPreparedPool = @ptrCast(@alignCast(ptr));
-    return try self.getOrPrepare(code_hash, raw_code);
+    return try self.getOrPrepareAssumeHashed(code_hash, raw_code);
 }
 
 test "wrong hash rejects admission atomically" {

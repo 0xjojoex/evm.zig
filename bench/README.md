@@ -10,6 +10,7 @@ lifecycle, and inner-loop data structures.
 | Single-engine VM loop | `zig build bench-vm-loop` | `zig build vm-loop` | Per-call runtime timing for `evmz` (`evmone-vm-loop` and `evm2-vm-loop` for peers) |
 | Opcode kernels | `zig build bench-kernel` | `zig build kernel` | Pure opcode loops on the null host (`small`, `edge`, `large`, `branch`) |
 | Block lifecycle | `zig build bench-block-lifecycle` | `zig build block-lifecycle` | `Executor` init, `BlockExecution` tx loop, and state persistence (`growable` vs `exact`) |
+| Mainnet block replay | — | `zig build block-replay -- <fixture.json>...` | Real mainnet blocks end to end from an execution witness, checked against the header; `evm2-block-replay` runs EVM2 on the same blocks |
 | Transaction loop | `zig build bench-tx-loop` | `zig build tx-loop` | One complete transaction per call on a long-lived VM (`evm2-tx-loop` and `evmone-tx-loop` for peers) |
 | Long-lived fixture transactions | — | `zig build tx-fixture -- fixtures/tx/*.json` | EVM2's 31 benchmark transactions and 68 precompile cases, each repeated on one long-lived executor; CodSpeed tracks it in `.github/workflows/codspeed.yml` |
 | Cross-engine transaction scoreboard | `zig build bench-tx-loop-compare` | `zig build tx-loop-compare` | The transaction loop on `evmz` and `evm2` (`evmone` on request), with a gas cross-check |
@@ -295,6 +296,27 @@ is CSV:
 ```text
 suite,policy,case,spec,repeat,txs,access_list_addresses,access_list_storage_keys,elapsed_ns,ns_per_tx,gas_used,block_gas_used,tx_count,commit
 ```
+
+## Mainnet block replay runner
+
+`zig build block-replay` replays mainnet blocks from each block's RLP and the
+execution witness Reth returns for it. `-Dmainnet-blocks` appends three pinned
+blocks (DEX-heavy, full, transfer-heavy), fetched once from a release asset:
+
+```sh
+zig build block-replay -Doptimize=ReleaseFast -Dmainnet-blocks -- --repeats 20
+python3 -I scripts/fetch_block_fixture.py <rpc> /tmp/blocks FIRST-LAST  # within ~600 blocks of the head
+```
+
+- `witness` times `stateless.RevisionValidator(.osaka).validate` and checks the
+  block against every header root.
+- `prestate` times the same transition over a `MemoryStore` filled by an untimed
+  run; it takes the state root on trust. `--code cold|warm` sets prepared-code
+  warmth.
+
+`zig build evm2-block-replay -- <capture.json>...` times EVM2 on `evm2 capture
+--range` output and also takes `-Dmainnet-blocks`. Its defaults match the
+`prestate` lane's; `--checks none --code warm` is EVM2's own bench.
 
 ## Transaction loop runner
 

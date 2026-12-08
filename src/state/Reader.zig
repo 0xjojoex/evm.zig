@@ -18,6 +18,10 @@ pub const VTable = struct {
     loadAccount: *const fn (ptr: *anyopaque, address: Address) anyerror!?Account,
     /// Returns bytes whose hash is `code_hash`. The reader owns the slice.
     loadCode: *const fn (ptr: *anyopaque, code_hash: [32]u8) anyerror![]const u8,
+    /// Whether `loadCode` already guarantees that its bytes hash to
+    /// `code_hash`. When set, `Reader.loadCode` skips its own hash check, and
+    /// the bytes flow into `state.CodeView`s that prepared-code backends trust
+    /// without hashing: safe builds assert the hash, unsafe builds assume it.
     loadCodeValidatesHash: bool = false,
     getStorage: *const fn (ptr: *anyopaque, address: Address, key: u256) anyerror!u256,
 };
@@ -28,10 +32,10 @@ pub fn loadAccount(self: Reader, address: Address) !?Account {
 
 pub fn loadCode(self: Reader, code_hash: [32]u8) ![]const u8 {
     const code = try self.vtable.loadCode(self.ptr, code_hash);
-    if (!self.vtable.loadCodeValidatesHash and
-        !std.mem.eql(u8, &crypto.keccak256(code), &code_hash))
-    {
-        return error.CodeHashMismatch;
+    if (!self.vtable.loadCodeValidatesHash) {
+        if (!crypto.digestEql(crypto.keccak256(code), code_hash)) return error.CodeHashMismatch;
+    } else if (std.debug.runtime_safety) {
+        std.debug.assert(crypto.digestEql(crypto.keccak256(code), code_hash));
     }
     return code;
 }

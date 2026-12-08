@@ -94,6 +94,48 @@ pub fn build(b: *std.Build) void {
     }
 
     {
+        const block_replay_mod = benchModule(b, "src/block_replay.zig", target, optimize, evmz_mod);
+        const block_replay = b.addExecutable(.{
+            .name = "evmz-block-replay",
+            .root_module = block_replay_mod,
+        });
+        b.installArtifact(block_replay);
+
+        const run_block_replay = b.addRunArtifact(block_replay);
+        run_block_replay.addPassthruArgs();
+        b.step("block-replay", "Replay mainnet blocks from execution-witness fixtures").dependOn(&run_block_replay.step);
+        b.step("install-block-replay", "Install only the block-replay runner")
+            .dependOn(&b.addInstallArtifact(block_replay, .{}).step);
+
+        const run_evm2 = b.addSystemCommand(&.{
+            "cargo",           "+1.96.0",               "run", "--quiet", "--release", "--locked",
+            "--manifest-path", "evm2-block/Cargo.toml", "--",
+        });
+        run_evm2.setCwd(b.path("."));
+        run_evm2.setEnvironmentVariable("EVM2_DISPATCH_BACKEND", "packed");
+        run_evm2.setEnvironmentVariable("CARGO_TARGET_DIR", "evm2-block/target");
+        addNativeRustFlags(run_evm2);
+        run_evm2.addPassthruArgs();
+        b.step("evm2-block-replay", "Replay mainnet blocks from evm2 capture fixtures on EVM2").dependOn(&run_evm2.step);
+
+        // One block per transaction mix, picked from a scan of blocks
+        // 26574539-26577648. Reth serves witnesses only about 600 blocks
+        // back, so the pack is the only copy.
+        const pinned_blocks = [_][]const u8{
+            "26577351", // DEX-heavy: 0.60 swaps per transaction across 362
+            "26577375", // full: 96% of the gas limit, 420 mixed transactions
+            "26577587", // transfer-heavy: 78% plain transfers across 572
+        };
+        const mainnet_blocks = b.option(bool, "mainnet-blocks", "Append the pinned mainnet blocks to block-replay and evm2-block-replay") orelse false;
+        if (mainnet_blocks) if (b.lazyDependency("mainnet_blocks", .{})) |dep| {
+            for (pinned_blocks) |block| {
+                run_block_replay.addFileArg(dep.path(b.fmt("evmz/{s}.json", .{block})));
+                run_evm2.addFileArg(dep.path(b.fmt("evm2/{s}.json", .{block})));
+            }
+        };
+    }
+
+    {
         const tx_loop_mod = benchModule(b, "src/tx_loop.zig", target, optimize, evmz_mod);
         const tx_loop = b.addExecutable(.{
             .name = "evmz-tx-loop",

@@ -51,6 +51,8 @@ const MemoryStore = @This();
 
 allocator: std.mem.Allocator,
 accounts: sparse_hash_map.WithContext(Address, MemoryAccount, Address.HashContext),
+/// Code by hash. Every key is the keccak of its value: only `putCode` inserts,
+/// after its callers check the hash, and `reader()` relies on it.
 codes: sparse_hash_map.Auto([32]u8, []u8),
 
 pub fn init(allocator: std.mem.Allocator) MemoryStore {
@@ -68,11 +70,17 @@ pub fn deinit(self: *MemoryStore) void {
 }
 
 pub fn reader(self: *MemoryStore) StateReader {
-    return .{ .ptr = self, .vtable = &.{
-        .loadAccount = loadAccount,
-        .loadCode = loadCode,
-        .getStorage = getStorage,
-    } };
+    return .{
+        .ptr = self,
+        .vtable = &.{
+            .loadAccount = loadAccount,
+            .loadCode = loadCode,
+            // Every code-table entry is hash-checked on insertion, and the
+            // account-scan fallback checks the bytes it returns.
+            .loadCodeValidatesHash = true,
+            .getStorage = getStorage,
+        },
+    };
 }
 
 /// Borrow a read-concurrent view of this store.
@@ -466,6 +474,19 @@ test "memory store rejects empty code with non-empty explicit hash" {
 
     try std.testing.expectError(error.CodeHashMismatch, memory.putAccount(address, &account));
     try std.testing.expect(memory.getAccount(address) == null);
+}
+
+test "memory store reader rejects code under a stale account code hash" {
+    const address = addr(0xbad);
+    var memory = MemoryStore.init(std.testing.allocator);
+    defer memory.deinit();
+
+    var account = try memory.getOrCreateAccount(address);
+    try account.setCode(&.{0x5f});
+    const stale_hash = evmz.crypto.keccak256(&.{0x00});
+    account.account.code_hash = stale_hash;
+
+    try std.testing.expectError(error.CodeHashMismatch, memory.reader().loadCode(stale_hash));
 }
 
 test "memory store exposes committer adapter" {

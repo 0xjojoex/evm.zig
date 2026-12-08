@@ -1,7 +1,8 @@
 //! Block-lifetime prepared-code cache layered over the static system artifacts.
 //!
 //! Witness code is prepared once per block per code instead of once per
-//! transaction touch; admission re-verifies the hash before retention. System
+//! transaction touch; admission trusts the authenticated hash the state layer
+//! passes (see `Backend.VTable.admit`) instead of hashing the bytes again. System
 //! contract hashes keep resolving from the comptime artifacts even when the
 //! witness omits their bytes.
 //!
@@ -80,7 +81,7 @@ fn prepareIndexed(
         return static_view;
     }
 
-    const view = try self.pool.getOrPrepare(code_hash, raw_code);
+    const view = try self.pool.getOrPrepareAssumeHashed(code_hash, raw_code);
     self.indexed.items[slot] = .{ .hash = code_hash, .view = view };
     return view;
 }
@@ -112,7 +113,7 @@ fn lookup(ptr: *anyopaque, code_hash: [32]u8) !?Bytecode.View {
 
 fn admit(ptr: *anyopaque, code_hash: [32]u8, raw_code: []const u8) !?Bytecode.View {
     const self: *BlockPreparedCode = @ptrCast(@alignCast(ptr));
-    return try self.pool.getOrPrepare(code_hash, raw_code);
+    return try self.pool.getOrPrepareAssumeHashed(code_hash, raw_code);
 }
 
 fn lookupIndexed(ptr: *anyopaque, index: u32, code_hash: [32]u8) ?Bytecode.View {
@@ -218,25 +219,6 @@ test "indexed lane seeds system contract slots from the static artifacts" {
     try std.testing.expectEqual(static_view.bytes.ptr, admitted.bytes.ptr);
     try std.testing.expectEqual(static_view.bytes.ptr, be.lookupIndexed(4, code_hash).?.bytes.ptr);
     try std.testing.expectEqual(@as(usize, 0), block_pool.pool.count());
-}
-
-test "indexed admission rejects a wrong hash atomically" {
-    var block_pool = BlockPreparedCode.init(std.testing.allocator);
-    defer block_pool.deinit();
-    const be = block_pool.backend();
-
-    const raw_code = [_]u8{ 0x60, 0x01, 0x00 };
-    const wrong_hash: [32]u8 = @splat(0xff);
-    try std.testing.expectError(error.CodeHashMismatch, be.admitIndexed(2, wrong_hash, &raw_code));
-    try std.testing.expectEqual(@as(usize, 0), block_pool.pool.count());
-    try std.testing.expectEqual(@as(?Bytecode.View, null), be.lookupIndexed(2, wrong_hash));
-
-    const code_hash = crypto.keccak256(&raw_code);
-    const retained = (try be.admitIndexed(2, code_hash, &raw_code)).?;
-    try std.testing.expectError(error.CodeHashMismatch, be.admitIndexed(2, wrong_hash, &raw_code));
-    try std.testing.expectEqual(retained.bytes.ptr, be.lookupIndexed(2, code_hash).?.bytes.ptr);
-    try std.testing.expectEqual(@as(usize, 1), block_pool.pool.count());
-    try std.testing.expectEqual(raw_code.len, block_pool.pool.retained_code_bytes);
 }
 
 test "reverted code refs reuse retained artifacts across executions" {

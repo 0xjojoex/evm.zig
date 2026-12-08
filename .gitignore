@@ -6,6 +6,7 @@ __pycache__/
 .venv/
 *.egg-info/
 bench/evm2/target/
+bench/evm2-block/target/
 output/
 .kraft/
 guest/runtime/**/target/
