@@ -24,12 +24,14 @@ pub fn build(b: *std.Build) void {
     );
     const profile = b.option(Profile, "profile", "Build profile") orelse .native;
     const native_keccak = b.option(KeccakOption, "native-keccak", "Native Keccak backend") orelse .auto;
+    const mcl_jit = b.option(bool, "mcl-jit", "Use mcl's JIT for BN254 on x86_64 targets with ADX and BMI2") orelse false;
 
     const evmz_dep = b.dependency("evmz", .{
         .target = target,
         .optimize = optimize,
         .profile = profile,
         .@"native-keccak" = native_keccak,
+        .@"mcl-jit" = mcl_jit,
     });
     const evmone_dep = b.dependency("evmone", .{ .target = target, .optimize = optimize });
     const intx_dep = b.dependency("intx", .{ .target = target, .optimize = optimize });
@@ -386,6 +388,7 @@ pub fn build(b: *std.Build) void {
             .optimize = micro_optimize,
             .profile = profile,
             .@"native-keccak" = native_keccak,
+            .@"mcl-jit" = mcl_jit,
         });
         const micro_evmz_mod = micro_evmz_dep.module("evmz");
         micro_evmz_mod.omit_frame_pointer = true;

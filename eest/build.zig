@@ -19,11 +19,13 @@ pub fn build(b: *std.Build) void {
     ) orelse false;
     const profile = b.option(Profile, "profile", "Build profile") orelse .native;
     const native_keccak = b.option(KeccakBackend, "native-keccak", "Native Keccak backend") orelse .xkcp;
+    const mcl_jit = b.option(bool, "mcl-jit", "Use mcl's JIT for BN254 on x86_64 targets with ADX and BMI2") orelse false;
     const evmz_dep = b.dependency("evmz", .{
         .target = target,
         .optimize = optimize,
         .profile = profile,
         .@"native-keccak" = native_keccak,
+        .@"mcl-jit" = mcl_jit,
     });
     const evmz_mod = evmz_dep.module("evmz");
     const tools = evmzTools(b, evmz_dep, target, optimize, evmz_mod);

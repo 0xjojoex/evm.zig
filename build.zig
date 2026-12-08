@@ -20,6 +20,7 @@ const zisk: ZiskConfig = .{
 const EvmzBuildConfig = struct {
     profile: Profile,
     native_keccak: KeccakBackend,
+    mcl_jit: bool,
 };
 
 const PackageModules = struct {
@@ -106,6 +107,7 @@ pub fn build(b: *std.Build) void {
     const evmz_build = EvmzBuildConfig{
         .profile = profile,
         .native_keccak = native_keccak,
+        .mcl_jit = mcl_jit,
     };
     const stateless_schemas = b.option(
         []const []const u8,
@@ -1953,6 +1955,7 @@ fn addBenchMicroDelegate(
 fn addEvmzBuildArgs(run: *std.Build.Step.Run, b: *std.Build, config: EvmzBuildConfig) void {
     run.addArg(b.fmt("-Dprofile={t}", .{config.profile}));
     run.addArg(b.fmt("-Dnative-keccak={t}", .{config.native_keccak}));
+    run.addArg(b.fmt("-Dmcl-jit={}", .{config.mcl_jit}));
 }
 
 const XkcpLane = enum {
