@@ -202,6 +202,7 @@ jobs:
           - target: x86_64-linux-musl
           - target: aarch64-linux-musl
           - target: riscv64-linux-musl
+          - target: x86_64-macos
 
     steps:
       - name: Checkout
