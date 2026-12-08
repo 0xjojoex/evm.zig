@@ -24,6 +24,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const profile = b.option(Profile, "profile", "Build profile") orelse .native;
     const native_keccak = b.option(KeccakOption, "native-keccak", "Native Keccak backend") orelse .auto;
+    const mcl_jit = b.option(bool, "mcl-jit", "Use mcl's JIT for BN254 on x86_64 targets with ADX and BMI2") orelse false;
     const selected_path = b.option(
         []const u8,
         "example-name",
@@ -35,6 +36,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .profile = profile,
         .@"native-keccak" = native_keccak,
+        .@"mcl-jit" = mcl_jit,
     }).module("evmz");
 
     const run_selected_step = b.step("example", "Run the selected Zig example");
