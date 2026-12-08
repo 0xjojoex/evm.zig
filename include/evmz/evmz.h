@@ -48,8 +48,9 @@
  *   a NULL pointer.
  *
  * Linking: `zig build c-api` installs this header, `libevmz.a` and `libblst.a`.
- * Link both archives and LLVM's C++ runtime: `-levmz -lblst -lc++`. GNU
- * libstdc++ is not a substitute; the archive refers to libc++'s `std::__1`.
+ * Link both archives with a C toolchain: `-levmz -lblst`. They need only libc;
+ * no C++ runtime. A build with `-Dmcl-jit` also needs LLVM's C++ runtime,
+ * `-lc++`: it refers to libc++'s `std::__1`, so GNU libstdc++ is no substitute.
  */
 
 #include <stddef.h>

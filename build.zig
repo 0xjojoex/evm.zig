@@ -333,7 +333,6 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tools/t8n/main.zig"),
         .target = target,
         .optimize = optimize,
-        .link_libcpp = true,
         .imports = &.{.{ .name = "evmz", .module = native_evmz_mod }},
     });
     const cli_mod = b.createModule(.{
@@ -883,8 +882,8 @@ const CApiConfig = struct {
 ///
 /// `zig build c-api` installs the static archive, `libblst`, and the header.
 /// The archive holds evmz, compiler-rt, and every native provider except blst,
-/// which is its own archive: a host links `-levmz -lblst` plus a C++ runtime
-/// for the bn254 backend. Returns the step that tests the ABI.
+/// which is its own archive: a host links `-levmz -lblst`, plus libc++ when
+/// built with `-Dmcl-jit`. Returns the step that tests the ABI.
 fn addCApi(b: *std.Build, config: CApiConfig) *std.Build.Step {
     const header_path = b.path("include/evmz/evmz.h");
     const options = b.addOptions();
@@ -1053,7 +1052,6 @@ fn addTests(b: *std.Build, config: TestConfig) TestSteps {
         .root_source_file = b.path("src/zkvm_accelerators_native_test.zig"),
         .target = config.target,
         .optimize = config.optimize,
-        .link_libcpp = true,
     });
     provider_mod.addOptions("build_options", config.native_build_options);
     addPrecompileNative(b, provider_mod, config.native_precompiles);
@@ -1063,7 +1061,7 @@ fn addTests(b: *std.Build, config: TestConfig) TestSteps {
     });
     provider.use_llvm = true;
     zkvm_test_mod.addObject(provider);
-    zkvm_test_mod.link_libcpp = true;
+    zkvm_test_mod.link_libcpp = config.native_precompiles.link_libcpp;
 
     const zkvm_tests = b.addTest(.{
         .name = "evmz-zkvm-tests",
@@ -1089,7 +1087,7 @@ fn addTests(b: *std.Build, config: TestConfig) TestSteps {
         .packages = config.packages,
     });
     zkvm_all_test_mod.addObject(provider);
-    zkvm_all_test_mod.link_libcpp = true;
+    zkvm_all_test_mod.link_libcpp = config.native_precompiles.link_libcpp;
     const zkvm_all_tests = b.addTest(.{
         .name = "evmz-zkvm-all-tests",
         .root_module = zkvm_all_test_mod,
@@ -1751,6 +1749,9 @@ fn pathExists(b: *std.Build, sub_path: []const u8) bool {
 
 const NativePrecompileDeps = struct {
     object: *std.Build.Step.Compile,
+    /// Only mcl's JIT needs the C++ runtime; the default object references
+    /// none of it, so a host links it with a C toolchain alone.
+    link_libcpp: bool,
     blst_lib: *std.Build.Step.Compile,
     bindings: *std.Build.Module,
 };
@@ -1760,7 +1761,7 @@ fn nativePrecompileDeps(
     target: std.Build.ResolvedTarget,
     optimize: std.lang.Optimize,
     pic: ?bool,
-    mcl_jit: bool,
+    mcl_jit_requested: bool,
 ) ?NativePrecompileDeps {
     const blst_dep = b.lazyDependency("blst", .{ .target = target, .optimize = optimize }) orelse return null;
     const mcl_dep = b.lazyDependency("mcl", .{}) orelse return null;
@@ -1777,9 +1778,23 @@ fn nativePrecompileDeps(
     translator.addIncludePath(b.path("src/precompile"));
     // `crypto.bls` calls blst directly.
     translator.addIncludePath(blst_dep.path("bindings"));
+    // mcl's xbyak JIT generates mulx/adcx/adox field arithmetic at init, about
+    // a fifth faster than the LLVM backend. On a CPU without ADX it generates
+    // nothing and leaves mcl slower than the LLVM backend, so `-Dmcl-jit` takes
+    // effect only when the target guarantees ADX and BMI2. It is off by default
+    // because the JIT needs writable-then-executable memory: mcl falls back to
+    // the LLVM backend only when mmap or mprotect fails with EPERM. A seccomp
+    // policy that kills on mprotect(PROT_EXEC) kills the process, and an
+    // ENOMEM from the JIT's mmap or a failing mprotect(READ|EXEC) after its
+    // probe crashes it.
+    const target_info = target.result;
+    const mcl_jit = mcl_jit_requested and target_info.cpu.arch == .x86_64 and
+        target_info.os.tag != .windows and
+        target_info.cpu.has(.x86, .adx) and target_info.cpu.has(.x86, .bmi2);
     return .{
         .bindings = translator.mod,
         .object = buildNativePrecompileObject(b, target, optimize, blst_dep, mcl_dep, pic, mcl_jit),
+        .link_libcpp = mcl_jit,
         .blst_lib = buildBlstLibrary(b, target, optimize, blst_dep, pic),
     };
 }
@@ -2144,7 +2159,7 @@ fn addPrecompileNative(
     deps: NativePrecompileDeps,
 ) void {
     module.link_libc = true;
-    module.link_libcpp = true;
+    if (deps.link_libcpp) module.link_libcpp = true;
     module.addIncludePath(b.path("src/precompile"));
     module.addImport("precompile_c", deps.bindings);
     module.addObject(deps.object);
@@ -2158,7 +2173,7 @@ fn buildNativePrecompileObject(
     blst_dep: *std.Build.Dependency,
     mcl_dep: *std.Build.Dependency,
     pic: ?bool,
-    mcl_jit_requested: bool,
+    mcl_jit: bool,
 ) *std.Build.Step.Compile {
     const mcl_common_flags = [_][]const u8{
         "-std=c++20",
@@ -2173,23 +2188,24 @@ fn buildNativePrecompileObject(
         "-DMCL_BINT_ASM_X64=0",
         "-DMCL_MSM=0",
     };
-    // mcl's xbyak JIT generates mulx/adcx/adox field arithmetic at init, about
-    // a fifth faster than the LLVM backend. On a CPU without ADX it generates
-    // nothing and leaves mcl slower than the LLVM backend, so `-Dmcl-jit` takes
-    // effect only when the target guarantees ADX and BMI2. It is off by default
-    // because the JIT needs writable-then-executable memory: mcl falls back to
-    // the LLVM backend only when mmap or mprotect fails with EPERM. A seccomp
-    // policy that kills on mprotect(PROT_EXEC) kills the process, and an
-    // ENOMEM from the JIT's mmap or a failing mprotect(READ|EXEC) after its
-    // probe crashes it.
-    const target_info = target.result;
-    const mcl_jit = mcl_jit_requested and target_info.cpu.arch == .x86_64 and
-        target_info.os.tag != .windows and
-        target_info.cpu.has(.x86, .adx) and target_info.cpu.has(.x86, .bmi2);
+    // Without the JIT, mcl builds in its standalone mode: no exceptions, no
+    // std::string, no malloc. With -fno-rtti, no C++ statics needing a
+    // guard or __cxa_atexit, and bn254.cpp avoiding the standard library's
+    // allocating types, the object references only libc and compiler-rt.
+    // -fno-threadsafe-statics is safe: mcl's only guarded statics belong to its
+    // random generator, which no precompile calls. The JIT (xbyak) needs
+    // std::string and exceptions, so it keeps the C++ runtime.
     const mcl_flags: []const []const u8 = if (mcl_jit)
         &mcl_common_flags
     else
-        &(mcl_common_flags ++ [_][]const u8{"-DMCL_DONT_USE_XBYAK"});
+        &(mcl_common_flags ++ [_][]const u8{
+            "-DMCL_DONT_USE_XBYAK",
+            "-DMCL_STANDALONE",
+            "-fno-exceptions",
+            "-fno-rtti",
+            "-fno-threadsafe-statics",
+            "-fno-use-cxa-atexit",
+        });
     const c_flags = &[_][]const u8{
         "-Wall",
         "-Wextra",
@@ -2198,6 +2214,7 @@ fn buildNativePrecompileObject(
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        // For libc++'s headers; an object links nothing.
         .link_libcpp = true,
         .pic = pic,
     });

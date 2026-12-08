@@ -94,15 +94,30 @@ jobs:
         run: zig build c-api-test -Dc-api-revisions=all -j2 --summary all
 
       # c-api-test links with Zig's linker; a host links the installed,
-      # padded archives with its own toolchain.
-      - name: Link the installed archives with Apple's toolchain
-        if: runner.os == 'macOS'
+      # padded archives with its own C toolchain and no C++ runtime.
+      - name: Link the installed archives with the host's C toolchain
         run: |
           zig build c-api --prefix "$RUNNER_TEMP/evmz" -j2
           cc -std=c99 -Wall -Wextra -Wpedantic -Werror tools/c_api_smoke.c \
             -I"$RUNNER_TEMP/evmz/include" -L"$RUNNER_TEMP/evmz/lib" \
-            -levmz -lblst -lc++ -o "$RUNNER_TEMP/c-api-smoke"
+            -levmz -lblst -o "$RUNNER_TEMP/c-api-smoke"
           "$RUNNER_TEMP/c-api-smoke"
+
+      # A platform's libc++ may differ from Zig's (Android's is std::__ndk1),
+      # so the archives must not need one even where the host links it anyway.
+      - name: Check the archives reference no C++ runtime
+        run: |
+          # nm runs on its own so that -e stops the step if it fails.
+          nm -u "$RUNNER_TEMP/evmz/lib/libevmz.a" "$RUNNER_TEMP/evmz/lib/libblst.a" \
+            > "$RUNNER_TEMP/undefined.txt"
+          cxx=$(awk '{ print $NF }' "$RUNNER_TEMP/undefined.txt" \
+            | { grep -E '^_?(__cxa_|__gxx_personality|_Unwind_Resume|__dso_handle|__dynamic_cast|_Zn[wa]|_Zd[la]|_ZT[ISV]|_ZSt|_ZNSt|_ZNKSt)' || true; } \
+            | sort -u)
+          if [ -n "$cxx" ]; then
+            echo "libevmz.a or libblst.a references the C++ runtime:"
+            echo "$cxx"
+            exit 1
+          fi
 
   fuzz:
     name: Fuzz pure-Zig units
