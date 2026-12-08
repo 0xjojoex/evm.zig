@@ -87,6 +87,16 @@ pub const ParallelResources = differential_executor.Resources;
 
 pub const TransactionInput = transaction.DecodedTransaction;
 
+/// One decoded transaction of type `Transaction` with the envelope bytes its
+/// transaction-trie leaf commits to. `TransactionInput` for Ethereum's type.
+pub fn DecodedFor(comptime Transaction: type) type {
+    if (Transaction == transaction.Transaction) return TransactionInput;
+    return struct {
+        tx: Transaction,
+        encoded: []const u8,
+    };
+}
+
 pub const ExecutionCapture = block_capture.Execution;
 pub const ObservationTarget = block_capture.ObservationTarget;
 
@@ -148,8 +158,11 @@ pub const ParentHeaderContext = struct {
     }
 };
 
-fn BlockInputType(comptime Transactions: type) type {
+fn BlockInputType(comptime Transactions: type, comptime NativeContractType: type) type {
     return struct {
+        /// The bound engine's `Spec.native_contract`.
+        pub const NativeContract = NativeContractType;
+
         env: Env = .{},
         block_hash_source: ?BlockHashSource = null,
         block_header: ?BlockHeader = null,
@@ -179,23 +192,31 @@ fn BlockInputType(comptime Transactions: type) type {
         /// This is independent from resource preparation and never changes
         /// transaction warm/cold gas semantics.
         precheck_block_access_list_state: bool = false,
+        /// The engine's native-contract instance, borrowed for the call.
+        /// Required when the spec defines native contracts; Ethereum specs
+        /// have none. Experimental, like `Spec.native_contract`.
+        native_contract: ?*NativeContract = null,
     };
 }
 
 /// Checked validation input. Transactions are canonical raw envelopes decoded
 /// once inside `apply`, then the same bytes feed the transaction trie.
-pub const BlockInput = BlockInputType([]const []const u8);
+pub const BlockInput = BlockInputType([]const []const u8, execution.NoNativeContracts);
 
 /// Trusted-adapter validation input. Every decoded transaction must match its
 /// encoded envelope; `applyAssumeDecoded` deliberately does not prove this.
-pub const AssumeDecodedBlockInput = BlockInputType([]const TransactionInput);
+pub const AssumeDecodedBlockInput = BlockInputType(
+    []const TransactionInput,
+    execution.NoNativeContracts,
+);
 
 /// Internal to `eth/`: shared by the differential block executor.
 pub fn assumeDecodedBlockInput(
-    input: BlockInput,
+    comptime NativeContract: type,
+    input: BlockInputType([]const []const u8, NativeContract),
     state_backend: Backend,
     transactions: []const TransactionInput,
-) AssumeDecodedBlockInput {
+) BlockInputType([]const TransactionInput, NativeContract) {
     return .{
         .env = input.env,
         .block_hash_source = input.block_hash_source,
@@ -215,11 +236,12 @@ pub fn assumeDecodedBlockInput(
         .capture = input.capture,
         .bal_differential = input.bal_differential,
         .precheck_block_access_list_state = input.precheck_block_access_list_state,
+        .native_contract = input.native_contract,
     };
 }
 
 /// Internal to `eth/`: shared by the differential block executor.
-pub fn resetBalReport(input: AssumeDecodedBlockInput) void {
+pub fn resetBalReport(input: anytype) void {
     if (input.bal_differential) |report| report.reset();
 }
 
@@ -233,7 +255,7 @@ pub const Claims = struct {
 };
 
 /// Internal to `eth/`: shared by the differential block executor.
-pub fn validationClaims(input: AssumeDecodedBlockInput) Claims {
+pub fn validationClaims(input: anytype) Claims {
     return .{
         .root_checks = input.root_checks,
         .header = input.header_claims,
@@ -306,6 +328,12 @@ pub const Status = enum {
     block_hash_mismatch,
     /// A checked system call's contract has no code.
     system_contract_empty,
+    /// A chain's `finalize` found the block breaking one of the chain's rules,
+    /// such as a system transaction that differs from the one it expects.
+    chain_rule_violation,
+    /// A transaction the chain deferred to `finalize` was never run by it.
+    /// `tx_index` is its body index.
+    deferred_transaction_unconsumed,
 };
 
 pub const Result = struct {
@@ -419,15 +447,42 @@ pub fn Bind(comptime revision: Revision, comptime ExactVm: type) type {
         @compileError("engine spec block_access_list disagrees with the " ++
             @tagName(revision) ++ " header lineage");
     }
-    const BlockInputAlias = BlockInput;
-    const AssumeDecodedBlockInputAlias = AssumeDecodedBlockInput;
+    const NativeContract = ExactVm.spec.native_contract;
+    // The differential and production lanes build their own executors without
+    // a native-contract instance, so a native engine binds validation only.
+    const has_native_contracts = NativeContract != execution.NoNativeContracts;
+    // A chain's own transaction type has no raw decoder here and no BAL lane:
+    // it binds decoded validation only, like a native engine.
+    const ethereum_transactions = ExactVm.Transaction == transaction.Transaction;
+    if (!usesEthereumTypes(ExactVm)) requireChainBlockHooks(ExactVm);
+    if (hasChainFinalize(ExactVm)) requireChainFinalizeHooks(ExactVm);
+    const validation_only = has_native_contracts or !foldsEthereumBlock(ExactVm);
+    const BlockInputAlias = BlockInputType([]const []const u8, NativeContract);
+    const AssumeDecodedBlockInputAlias = BlockInputType(
+        []const DecodedFor(ExactVm.Transaction),
+        NativeContract,
+    );
     const ProduceInputAlias = ProduceInput;
     const AssumeDecodedProduceInputAlias = AssumeDecodedProduceInput;
     const block_access_list_enabled = ExactVm.spec.block.block_access_list;
     const external_capture_enabled = supportsExternalObservationCapture(ExactVm.World);
     const bal_production_enabled = block_access_list_enabled and
-        supportsBlockProduction(ExactVm.World);
-    const bal_differential_enabled = block_access_list_enabled and external_capture_enabled;
+        supportsBlockProduction(ExactVm.World) and !validation_only;
+    const bal_differential_enabled = block_access_list_enabled and external_capture_enabled and
+        !validation_only;
+    const differential_supported = external_capture_enabled and !validation_only;
+    const Raw = struct {
+        fn apply(allocator: std.mem.Allocator, input: BlockInputAlias) !Result {
+            try requireNativeContract(has_native_contracts, input.native_contract);
+            try requireCaptureSupport(
+                external_capture_enabled,
+                ExactVm.compile_options,
+                input.capture,
+            );
+            try requireDifferentialSupport(differential_supported, input.bal_differential);
+            return applyExact(revision, ExactVm, allocator, input);
+        }
+    };
     const Producer = struct {
         fn produce(allocator: std.mem.Allocator, input: ProduceInputAlias) !ProduceOutcome {
             try requireCaptureSupport(external_capture_enabled, ExactVm.compile_options, input.capture);
@@ -469,18 +524,19 @@ pub fn Bind(comptime revision: Revision, comptime ExactVm: type) type {
         else
             struct {};
 
-        pub fn apply(allocator: std.mem.Allocator, input: BlockInputAlias) !Result {
-            try requireCaptureSupport(external_capture_enabled, compile_options, input.capture);
-            try requireDifferentialSupport(external_capture_enabled, input.bal_differential);
-            return applyExact(revision, ExactVm, allocator, input);
-        }
+        /// Decode raw Ethereum envelopes, then validate. Absent for a chain
+        /// with its own transaction type, which decodes them itself and calls
+        /// `applyAssumeDecoded`. A spec with native contracts asserts
+        /// `input.native_contract`.
+        pub const apply = if (ethereum_transactions) Raw.apply else struct {};
 
         pub fn applyAssumeDecoded(
             allocator: std.mem.Allocator,
             input: AssumeDecodedBlockInputAlias,
         ) !Result {
+            try requireNativeContract(has_native_contracts, input.native_contract);
             try requireCaptureSupport(external_capture_enabled, compile_options, input.capture);
-            try requireDifferentialSupport(external_capture_enabled, input.bal_differential);
+            try requireDifferentialSupport(differential_supported, input.bal_differential);
             return applyAssumeDecodedExact(revision, ExactVm, allocator, input);
         }
     };
@@ -543,7 +599,7 @@ fn applyExact(
     comptime revision: Revision,
     comptime Engine: type,
     allocator: std.mem.Allocator,
-    input: BlockInput,
+    input: anytype,
 ) !Result {
     var state_backend = input.state_backend;
 
@@ -561,7 +617,12 @@ fn applyExact(
         revision,
         Engine,
         allocator,
-        assumeDecodedBlockInput(input, state_backend, decoded_transactions.transactions),
+        assumeDecodedBlockInput(
+            @TypeOf(input).NativeContract,
+            input,
+            state_backend,
+            decoded_transactions.transactions,
+        ),
     );
 }
 
@@ -572,7 +633,7 @@ fn applyAssumeDecodedExact(
     comptime revision: Revision,
     comptime Engine: type,
     allocator: std.mem.Allocator,
-    caller_input: AssumeDecodedBlockInput,
+    caller_input: anytype,
 ) !Result {
     var block_prepared_code: BlockPreparedCode = .init(allocator);
     defer block_prepared_code.deinit();
@@ -580,7 +641,8 @@ fn applyAssumeDecodedExact(
     input.prepared_code_backend = input.prepared_code_backend orelse block_prepared_code.backend();
     resetBalReport(input);
     const result = (if (comptime Engine.spec.block.block_access_list and
-        supportsExternalObservationCapture(Engine.World))
+        supportsExternalObservationCapture(Engine.World) and
+        foldsEthereumBlock(Engine))
     blk: {
         if (input.bal_differential) |report| {
             var observer = differential_executor.Observer(revision, Engine).init(
@@ -779,7 +841,7 @@ fn PayloadFold(
         /// context copy costs measurable guest steps per transaction.
         inline fn executePayloadTransaction(
             self: *const @This(),
-            entry: *const TransactionInput,
+            entry: *const DecodedFor(Engine.Transaction),
             tx_index: usize,
             accumulated: *BlockAccumulator,
             requests_hash: [32]u8,
@@ -791,7 +853,7 @@ fn PayloadFold(
 
             self.collector.block_access_index =
                 try eth_bal.transactionIndex(try block_admission.transactionCount(tx_index));
-            const tx_blob_gas_used = try transactionBlobGasUsed(revision, Engine, &entry.tx);
+            const tx_blob_gas_used = try payloadBlobGasUsed(revision, Engine, &entry.tx);
             const next_blob_gas_used = std.math.add(u64, accumulated.blob_gas_used, tx_blob_gas_used) catch return error.BlobGasOverflow;
             if (next_blob_gas_used > accumulated.blob_gas_limit) {
                 const progress = self.block.progress();
@@ -878,12 +940,16 @@ fn PayloadFold(
                 };
             }
             accumulated.blob_gas_used = next_blob_gas_used;
-            const encoded_receipt = try eth_receipt.encodeView(
-                allocator,
-                entry.tx.kind,
-                receipt,
-                &receipt_logs_bloom,
-            );
+            const encoded_receipt = if (comptime usesEthereumTypes(Engine))
+                try eth_receipt.encodeView(allocator, entry.tx.kind, receipt, &receipt_logs_bloom)
+            else
+                try Engine.Chain.encodeReceipt(
+                    allocator,
+                    &entry.tx,
+                    &included.output,
+                    receipt,
+                    &receipt_logs_bloom,
+                );
             accumulated.encoded_receipts.append(allocator, encoded_receipt) catch |err| {
                 allocator.free(encoded_receipt);
                 return err;
@@ -1126,8 +1192,15 @@ fn executeBlock(
     if (block_rules.parentHeaderStatus(revision, input)) |status| return .{ .status = status };
     if (!block_rules.blockContextValid(revision, input)) return .{ .status = .header_surface_mismatch };
     if (input.env.gas_limit != 0) {
-        for (input.transactions, 0..) |entry, tx_index| {
-            if (entry.tx.gas_limit > input.env.gas_limit) {
+        for (input.transactions, 0..) |*entry, tx_index| {
+            // A deferred transaction runs outside the payload's gas budget,
+            // such as a Parlia system transaction's `MaxUint64 / 2`.
+            if (isDeferred(Engine, &entry.tx, input.env)) continue;
+            const tx_gas_limit = if (comptime @TypeOf(entry.tx) == transaction.Transaction)
+                entry.tx.gas_limit
+            else
+                Engine.Chain.gasLimit(&entry.tx);
+            if (tx_gas_limit > input.env.gas_limit) {
                 return .{ .status = .block_gas_exceeded, .tx_index = tx_index };
             }
         }
@@ -1189,6 +1262,12 @@ fn executeBlock(
         .state = executor_state,
         .prepared_code_backend = input.prepared_code_backend,
         .block_hash_source = input.block_hash_source,
+        // Production inputs carry no instance; `Bind` disables production
+        // for engines that need one.
+        .native_contract = if (@hasField(@TypeOf(input), "native_contract"))
+            input.native_contract
+        else
+            null,
     });
     const executor = &run.executor.?;
     if (bal_claim.counts) |counts| {
@@ -1271,7 +1350,13 @@ fn executeBlock(
         .step_capture = &step_capture,
         .observe_state = observe_state,
     };
+    var deferred: std.ArrayList(usize) = .empty;
+    defer deferred.deinit(allocator);
     for (input.transactions, 0..) |*entry, tx_index| {
+        if (isDeferred(Engine, &entry.tx, input.env)) {
+            try deferred.append(allocator, tx_index);
+            continue;
+        }
         if (try fold.executePayloadTransaction(
             entry,
             tx_index,
@@ -1280,6 +1365,16 @@ fn executeBlock(
             observer,
         )) |terminal| return terminal;
     }
+    if (comptime hasChainFinalize(Engine)) {
+        var finalize = ChainFinalizeContext(revision, Engine, @TypeOf(observation_sink)){
+            .fold = &fold,
+            .transactions = input.transactions,
+            .deferred = deferred.items,
+            .accumulated = &accumulated,
+            .requests_hash = computed_requests_hash,
+        };
+        if (try finalize.run()) |terminal| return terminal;
+    } else std.debug.assert(deferred.items.len == 0);
     if (comptime @TypeOf(observer) != void) try observer.finish();
 
     const effective_parent_blob_gas = if (revision.isImpl(.cancun))
@@ -1522,7 +1617,7 @@ fn transactPayload(
     };
 }
 
-fn transactionRoot(allocator: std.mem.Allocator, transactions: []const TransactionInput) ![32]u8 {
+fn transactionRoot(allocator: std.mem.Allocator, transactions: anytype) ![32]u8 {
     var encoded: std.ArrayList([]const u8) = .empty;
     defer encoded.deinit(allocator);
     try encoded.ensureTotalCapacity(allocator, transactions.len);
@@ -1619,6 +1714,183 @@ pub fn deriveRequests(
 pub fn freeRequests(allocator: std.mem.Allocator, requests: []const []const u8) void {
     for (requests) |request| allocator.free(request);
     allocator.free(requests);
+}
+
+/// Blob gas of one payload transaction: Ethereum's rule, or the chain's for its
+/// own transaction type.
+fn payloadBlobGasUsed(
+    comptime revision: Revision,
+    comptime Engine: type,
+    tx: *const Engine.Transaction,
+) !u64 {
+    if (comptime Engine.Transaction == transaction.Transaction)
+        return transactionBlobGasUsed(revision, Engine, tx);
+    return Engine.Chain.blobGasUsed(tx);
+}
+
+/// Whether the engine folds an Ethereum block: Ethereum's types and no chain
+/// finalize, so the BAL lanes and block production apply.
+fn foldsEthereumBlock(comptime Engine: type) bool {
+    return usesEthereumTypes(Engine) and !hasChainFinalize(Engine);
+}
+
+fn hasChainFinalize(comptime Engine: type) bool {
+    return @hasDecl(Engine.Chain, "finalize");
+}
+
+fn requireChainFinalizeHooks(comptime Engine: type) void {
+    if (!@hasDecl(Engine.Chain, "deferred"))
+        @compileError("a chain that declares `finalize` must declare `deferred`");
+}
+
+/// Whether the chain runs `tx` from its `finalize` rather than in body order.
+fn isDeferred(comptime Engine: type, tx: *const Engine.Transaction, env: Env) bool {
+    if (comptime !hasChainFinalize(Engine)) return false;
+    return Engine.Chain.deferred(tx, env);
+}
+
+/// What a chain's `finalize` runs against, after every other payload
+/// transaction and before withdrawals and the spec's end-of-block system calls.
+/// Experimental.
+///
+/// Deferred transactions run through the same fold as the payload, in body
+/// order, each when `transactNext` is called: their receipts, logs, and gas
+/// follow the payload's. Between them the chain may edit state; each edit is
+/// its own committed state transition. A block that ends inside `transactNext`
+/// (a rejection, a block-gas overflow) returns `error.BlockTerminated`, which
+/// `finalize` must propagate. Returning `error.ChainRuleViolation` ends the
+/// block as `chain_rule_violation`; leaving a deferred transaction unrun ends it
+/// as `deferred_transaction_unconsumed`.
+fn ChainFinalizeContext(
+    comptime revision: Revision,
+    comptime Engine: type,
+    comptime ObservationSink: type,
+) type {
+    const Decoded = DecodedFor(Engine.Transaction);
+    return struct {
+        const Self = @This();
+
+        fold: *const PayloadFold(revision, Engine, ObservationSink),
+        transactions: []const Decoded,
+        deferred: []const usize,
+        accumulated: *BlockAccumulator,
+        requests_hash: [32]u8,
+        next_index: usize = 0,
+        terminal: ?Result = null,
+
+        pub const Error = error{ BlockTerminated, ChainRuleViolation };
+
+        pub fn env(self: *const Self) Env {
+            return self.fold.env;
+        }
+
+        /// The next deferred transaction, or null once all have run.
+        pub fn next(self: *const Self) ?*const Decoded {
+            if (self.next_index == self.deferred.len) return null;
+            return &self.transactions[self.deferred[self.next_index]];
+        }
+
+        /// Run the next deferred transaction through the block fold.
+        pub fn transactNext(self: *Self) !void {
+            if (self.next_index == self.deferred.len) return error.ChainRuleViolation;
+            const tx_index = self.deferred[self.next_index];
+            self.next_index += 1;
+            if (try self.fold.executePayloadTransaction(
+                &self.transactions[tx_index],
+                tx_index,
+                self.accumulated,
+                self.requests_hash,
+                {},
+            )) |terminal| {
+                self.terminal = terminal;
+                return error.BlockTerminated;
+            }
+        }
+
+        pub fn balance(self: *Self, account: address.Address) !u256 {
+            return self.fold.executor.getBalance(account);
+        }
+
+        pub fn nonce(self: *Self, account: address.Address) !u64 {
+            const summary = try self.fold.executor.getAccount(account) orelse return 0;
+            return summary.nonce;
+        }
+
+        pub fn addBalance(self: *Self, account: address.Address, value: u256) !void {
+            try self.begin();
+            errdefer self.fold.executor.discardStateTransition();
+            try self.fold.executor.addBalance(account, value);
+            try self.fold.executor.commitTransaction();
+        }
+
+        /// False, with no change, when the balance is below `value`.
+        pub fn subtractBalance(self: *Self, account: address.Address, value: u256) !bool {
+            try self.begin();
+            errdefer self.fold.executor.discardStateTransition();
+            const ok = try self.fold.executor.subtractBalance(account, value);
+            if (!ok) {
+                self.fold.executor.discardStateTransition();
+                return false;
+            }
+            try self.fold.executor.commitTransaction();
+            return true;
+        }
+
+        pub fn setCode(self: *Self, account: address.Address, code: []const u8) !void {
+            try self.begin();
+            errdefer self.fold.executor.discardStateTransition();
+            try self.fold.executor.setCode(account, code);
+            try self.fold.executor.commitTransaction();
+        }
+
+        fn begin(self: *Self) !void {
+            try self.fold.executor.beginStateTransition(lifecycleExecutionContext(self.fold.env));
+        }
+
+        /// Run the chain's `finalize`; a terminal result ends the block.
+        fn run(self: *Self) !?Result {
+            Engine.Chain.finalize(self) catch |err| switch (err) {
+                error.BlockTerminated => return self.terminal.?,
+                error.ChainRuleViolation => return .{ .status = .chain_rule_violation },
+                error.InvalidWitness => return .{ .status = .invalid_witness },
+                else => return err,
+            };
+            if (self.next_index != self.deferred.len) return .{
+                .status = .deferred_transaction_unconsumed,
+                .tx_index = self.deferred[self.next_index],
+            };
+            return null;
+        }
+    };
+}
+
+/// Whether the engine folds Ethereum's transaction and output types, so the
+/// raw decoder and Ethereum receipts apply.
+fn usesEthereumTypes(comptime Engine: type) bool {
+    return Engine.Transaction == transaction.Transaction and
+        Engine.Output == vm.TxExecutionResult;
+}
+
+/// Compile-time check of the block hooks a chain with its own transaction or
+/// output type must declare (see `vm.VmWithChain`). Each is required: a
+/// missing `blobGasUsed` would silently count no blob gas.
+fn requireChainBlockHooks(comptime Engine: type) void {
+    const own_transaction = Engine.Transaction != transaction.Transaction;
+    const required = [_]struct { []const u8, bool }{
+        .{ "encodeReceipt", true },
+        .{ "gasLimit", own_transaction },
+        .{ "blobGasUsed", own_transaction },
+    };
+    for (required) |hook| {
+        if (hook[1] and !@hasDecl(Engine.Chain, hook[0]))
+            @compileError("a chain with its own Transaction or Output type must declare `" ++
+                hook[0] ++ "`");
+    }
+}
+
+/// A spec with native contracts executes only with the caller's instance.
+fn requireNativeContract(comptime has_native_contracts: bool, instance: anytype) !void {
+    if (has_native_contracts and instance == null) return error.MissingNativeContract;
 }
 
 /// Internal to `eth/`: shared with the BAL candidate lane.

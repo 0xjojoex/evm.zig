@@ -55,6 +55,33 @@ const TransactOutcome = union(enum) {
     rejected: transaction.validation.ValidationError,
     included: IncludedTransaction,
 };
+
+/// The included transaction of a fold whose program completes with `Output`.
+/// A chain output other than Ethereum's embeds it as `execution` and is kept
+/// whole as `output`, for the chain's receipt encoder.
+fn IncludedFor(comptime Output: type) type {
+    if (Output == transaction_result.Execution) return IncludedTransaction;
+    if (@FieldType(Output, "execution") != transaction_result.Execution)
+        @compileError("a chain Output must embed `execution: TxExecutionResult`");
+    return struct {
+        result: transaction_result.Execution,
+        receipt: transaction_result.Receipt,
+        output: Output,
+    };
+}
+
+fn OutcomeFor(comptime Output: type) type {
+    if (Output == transaction_result.Execution) return TransactOutcome;
+    return union(enum) {
+        rejected: transaction.validation.ValidationError,
+        included: IncludedFor(Output),
+    };
+}
+
+fn executionOf(output: anytype) *const transaction_result.Execution {
+    if (@TypeOf(output.*) == transaction_result.Execution) return output;
+    return &output.execution;
+}
 const BlockError = executor_errors.Error || error{
     BlockGasExceeded,
     Overflow,
@@ -89,13 +116,14 @@ pub fn ExecutionType(comptime Program: type) type {
         const PreludeError = error{};
         const PreludeBinding = transaction_program.PreludeBinding(PreludeError);
 
-        pub const Transaction = transaction.Transaction;
+        pub const Transaction = @FieldType(Program.TransactInput, "tx");
         pub const Prelude = Program.PreludeFor(PreludeError);
         pub const PreludeContext = Program.PreludeContextFor(PreludeError);
         pub const Env = transaction.Env;
-        pub const Included = IncludedTransaction;
+        pub const Output = Program.TransactOutput;
+        pub const Included = IncludedFor(Output);
         pub const Result = FoldResult;
-        pub const Outcome = TransactOutcome;
+        pub const Outcome = OutcomeFor(Output);
         pub const Error = BlockError;
 
         executor: *Executor,
@@ -114,7 +142,7 @@ pub fn ExecutionType(comptime Program: type) type {
                 pub fn transact(
                     self: @This(),
                     transaction_value: Transaction,
-                ) InstrumentedError!TransactOutcome {
+                ) InstrumentedError!Outcome {
                     return self.block_execution.transactOwned(
                         &transaction_value,
                         null,
@@ -127,7 +155,7 @@ pub fn ExecutionType(comptime Program: type) type {
                     self: @This(),
                     transaction_value: *const Transaction,
                     prelude: PreludeBinding,
-                ) InstrumentedError!TransactOutcome {
+                ) InstrumentedError!Outcome {
                     return self.block_execution.transactOwned(
                         transaction_value,
                         prelude,
@@ -166,7 +194,7 @@ pub fn ExecutionType(comptime Program: type) type {
         }
 
         /// Execute, include, and retain one Ethereum transaction atomically.
-        pub fn transact(self: *Self, transaction_value: Transaction) BlockError!TransactOutcome {
+        pub fn transact(self: *Self, transaction_value: Transaction) BlockError!Outcome {
             return self.transactOwned(&transaction_value, null, .normal, {});
         }
 
@@ -175,7 +203,7 @@ pub fn ExecutionType(comptime Program: type) type {
             self: *Self,
             transaction_value: *const Transaction,
             prelude: PreludeBinding,
-        ) BlockError!TransactOutcome {
+        ) BlockError!Outcome {
             return self.transactOwned(transaction_value, prelude, .normal, {});
         }
 
@@ -185,7 +213,7 @@ pub fn ExecutionType(comptime Program: type) type {
             prelude: ?PreludeBinding,
             mode: InstrumentationMode,
             observer: anytype,
-        ) (BlockError || observerError(@TypeOf(observer), Executor.Observation))!TransactOutcome {
+        ) (BlockError || observerError(@TypeOf(observer), Executor.Observation))!Outcome {
             self.claim.requireActive(self.executor);
             const input: Program.TransactInput = .{
                 .env = self.environment,
@@ -210,19 +238,20 @@ pub fn ExecutionType(comptime Program: type) type {
                     var executed = executed_value;
                     defer executed.discardIfCurrent();
                     const view = executed.view();
+                    const output = executionOf(view.output);
 
-                    const next = try advance(self.state_value, self.environment, view.output.gas);
+                    const next = try advance(self.state_value, self.environment, output.gas);
 
-                    const included: IncludedTransaction = .{
-                        .result = view.output.*,
-                        .receipt = .{
-                            .status = view.output.status,
-                            .gas_used = view.output.gas.used,
-                            .cumulative_gas_used = next.gas_used,
-                            .created_address = view.output.created_address,
-                            .logs = view.logs,
-                        },
+                    var included: Included = undefined;
+                    included.result = output.*;
+                    included.receipt = .{
+                        .status = output.status,
+                        .gas_used = output.gas.used,
+                        .cumulative_gas_used = next.gas_used,
+                        .created_address = output.created_address,
+                        .logs = view.logs,
                     };
+                    if (comptime Included != IncludedTransaction) included.output = view.output.*;
 
                     if (comptime @TypeOf(observer) != void)
                         try observer.observe(executed.observation());

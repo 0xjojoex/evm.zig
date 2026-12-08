@@ -9,6 +9,7 @@ const Withdrawal = @import("../eth/Withdrawal.zig");
 const Vm = @import("../vm.zig");
 const bal = @import("../eth/bal/model.zig");
 const block_stf = @import("../eth/block_stf.zig");
+const execution = @import("../execution.zig");
 const crypto = @import("../crypto.zig");
 const eth_header = @import("../eth/header.zig");
 const eth_spec = @import("../eth/spec.zig");
@@ -53,18 +54,35 @@ pub const Error = std.mem.Allocator.Error || rlp.ParseError || trie.Error || sta
 
 pub const CommitOutput = @import("../eth/block_stf.zig").CommitOutput;
 
-pub const Options = struct {
-    /// Prove every BAL-declared account/storage path before execution. Disabled
-    /// by default because witness-backed readers would otherwise traverse the
-    /// same proofs again during execution.
-    precheck_block_access_list_state: bool = false,
-    /// Optional expected-vs-observed BAL diagnostics.
-    bal_differential: ?*block_stf.BalDifferentialReport = null,
-    /// Optional accepted block-final delta and commitment node updates.
-    /// Validation clears it on entry and populates it only after every claim
-    /// matches.
-    commit_output: ?*CommitOutput = null,
-};
+/// Per-call options of a validator whose spec has no native contracts.
+pub const Options = OptionsFor(execution.NoNativeContracts);
+
+/// Per-call validation options for a spec whose `native_contract` is
+/// `NativeContract`. Each validator names its own as `ValidationOptions`.
+/// For a spec with native contracts, `native_contract` is a required field.
+pub fn OptionsFor(comptime NativeContract: type) type {
+    if (NativeContract != execution.NoNativeContracts) return struct {
+        precheck_block_access_list_state: bool = false,
+        bal_differential: ?*block_stf.BalDifferentialReport = null,
+        commit_output: ?*CommitOutput = null,
+        /// The engine's native-contract instance, borrowed for the call.
+        native_contract: *NativeContract,
+    };
+    return struct {
+        /// Prove every BAL-declared account/storage path before execution. Disabled
+        /// by default because witness-backed readers would otherwise traverse the
+        /// same proofs again during execution.
+        precheck_block_access_list_state: bool = false,
+        /// Optional expected-vs-observed BAL diagnostics.
+        bal_differential: ?*block_stf.BalDifferentialReport = null,
+        /// Optional accepted block-final delta and commitment node updates.
+        /// Validation clears it on entry and populates it only after every claim
+        /// matches.
+        commit_output: ?*CommitOutput = null,
+        /// Always null: the spec has no native contracts.
+        native_contract: ?*NativeContract = null,
+    };
+}
 
 /// Comptime configuration of a stateless validator, distinct from the
 /// per-call `stateless.ValidationOptions`. A struct rather than bare
@@ -112,14 +130,32 @@ pub fn RevisionValidatorWithOptions(
     comptime revision: Revision,
     comptime options: CompileOptions,
 ) type {
+    return RevisionValidatorFor(revision, eth_spec.specAt(revision), Vm.ethereum_chain, options);
+}
+
+/// Stateless validator for a custom `spec` and `Chain` on `revision`'s header
+/// lineage, such as a chain that extends a mainnet fork (`eth.osaka.extend(...)`)
+/// and routes its fees through its own transition (`Vm.VmWithChain`). Header
+/// and body rules follow `revision`; execution follows `spec` and `Chain`. The
+/// normalized input carries Ethereum transactions, so `Chain` keeps
+/// Ethereum's transaction and output types. A spec with native contracts takes
+/// its instance through the required `ValidationOptions.native_contract`, and
+/// its validator has only the `...WithOptions` entry points. Experimental.
+pub fn RevisionValidatorFor(
+    comptime revision: Revision,
+    comptime spec: Spec,
+    comptime Chain: type,
+    comptime options: CompileOptions,
+) type {
     switch (revision) {
         .prague, .osaka => {},
         else => @compileError("revision stateless validation supports Prague and Osaka"),
     }
-    return ValidatorType(block_stf.Bind(
-        revision,
-        Vm.VmWithOptions(eth_spec.specAt(revision), options.vm),
-    ));
+    const ChainVm = Vm.VmWithChain(spec, options.vm, Chain);
+    if (ChainVm.Transaction != transaction.Transaction or ChainVm.Output != Vm.TxExecutionResult)
+        @compileError("stateless input carries Ethereum transactions; " ++
+            "a chain with its own Transaction or Output type calls eth.block_stf directly");
+    return ValidatorType(block_stf.Bind(revision, ChainVm));
 }
 
 fn requireAmsterdamSpec(comptime spec: Spec) void {
@@ -135,33 +171,51 @@ fn ValidatorType(comptime ExactBlockStf: type) type {
         /// reads them back.
         pub const compile_options = ExactBlockStf.compile_options;
         pub const BlockStf = ExactBlockStf;
+        /// Per-call options; carries the native-contract instance when the
+        /// spec defines native contracts.
+        pub const ValidationOptions = OptionsFor(ExactBlockStf.spec.native_contract);
+        const options_required = ExactBlockStf.spec.native_contract != execution.NoNativeContracts;
 
         /// Uses the caller-owned invocation lifetime for all validation memory.
-        pub fn validate(allocator: std.mem.Allocator, input: input_mod.Input) Error!block_stf.Result {
-            return validateWithScratchExact(ExactBlockStf, allocator, &input, null, .{});
-        }
+        /// Absent for a spec with native contracts, whose options are required.
+        pub const validate = if (options_required) struct {} else Defaults.validate;
+
+        /// Absent for a spec with native contracts, like `validate`.
+        pub const validateWithCapture = if (options_required)
+            struct {}
+        else
+            Defaults.validateWithCapture;
+
+        const Defaults = struct {
+            fn validate(
+                allocator: std.mem.Allocator,
+                input: input_mod.Input,
+            ) Error!block_stf.Result {
+                return validateWithScratchExact(ExactBlockStf, allocator, &input, null, .{});
+            }
+
+            fn validateWithCapture(
+                allocator: std.mem.Allocator,
+                input: input_mod.Input,
+                capture: ?block_stf.ExecutionCapture,
+            ) Error!block_stf.Result {
+                return validateWithScratchExact(ExactBlockStf, allocator, &input, capture, .{});
+            }
+        };
 
         pub fn validateWithOptions(
             allocator: std.mem.Allocator,
             input: input_mod.Input,
-            validation_options: Options,
+            validation_options: ValidationOptions,
         ) Error!block_stf.Result {
             return validateWithScratchExact(ExactBlockStf, allocator, &input, null, validation_options);
-        }
-
-        pub fn validateWithCapture(
-            allocator: std.mem.Allocator,
-            input: input_mod.Input,
-            capture: ?block_stf.ExecutionCapture,
-        ) Error!block_stf.Result {
-            return validateWithScratchExact(ExactBlockStf, allocator, &input, capture, .{});
         }
 
         pub fn validateWithCaptureOptions(
             allocator: std.mem.Allocator,
             input: input_mod.Input,
             capture: ?block_stf.ExecutionCapture,
-            validation_options: Options,
+            validation_options: ValidationOptions,
         ) Error!block_stf.Result {
             return validateWithScratchExact(
                 ExactBlockStf,
@@ -179,7 +233,7 @@ fn validateWithScratchExact(
     allocator: std.mem.Allocator,
     input: *const input_mod.Input,
     capture: ?block_stf.ExecutionCapture,
-    options: Options,
+    options: OptionsFor(ExactBlockStf.spec.native_contract),
 ) Error!block_stf.Result {
     if (options.commit_output) |output| output.deinit();
     const block = &input.block;
@@ -215,7 +269,7 @@ fn validateExact(
     allocator: std.mem.Allocator,
     input: *const input_mod.Input,
     capture: ?block_stf.ExecutionCapture,
-    options: Options,
+    options: OptionsFor(ExactBlockStf.spec.native_contract),
     header_chain: *HeaderChain,
     parent_header: ParsedHeader,
 ) Error!block_stf.Result {
@@ -288,18 +342,19 @@ fn validateExact(
         .capture = capture,
         .bal_differential = options.bal_differential,
         .commit_output = options.commit_output,
+        .native_contract = options.native_contract,
         // Future optimization: verified values can seed the execution overlay
         // or reader cache, after which this can become the default without
         // repeating proof traversal. It never changes EVM warmth semantics.
         .precheck_block_access_list_state = shouldPrecheckBlockAccessListState(
             revision,
-            options,
+            options.precheck_block_access_list_state,
         ),
     }) catch |err| return mapBlockError(err);
 }
 
-fn shouldPrecheckBlockAccessListState(revision: Revision, options: Options) bool {
-    return revision.isImpl(.amsterdam) and options.precheck_block_access_list_state;
+fn shouldPrecheckBlockAccessListState(revision: Revision, requested: bool) bool {
+    return revision.isImpl(.amsterdam) and requested;
 }
 
 fn mapBlockError(err: anyerror) Error!block_stf.Result {
@@ -686,6 +741,65 @@ test "revision stateless validator binds matching tracked specs" {
     }
 }
 
+test "custom-spec validator binds its chain and requires native options" {
+    const Native = struct {
+        pub fn active(_: address.Address) bool {
+            return false;
+        }
+        pub fn execute(
+            _: *@This(),
+            _: anytype,
+            _: execution.NativeContractCall,
+        ) !execution.NativeContractStep {
+            return .{ .done = .{} };
+        }
+    };
+    const FeeChain = struct {
+        pub fn Transition(comptime Engine: type, comptime Ethereum: type) type {
+            _ = Engine;
+            return Ethereum;
+        }
+    };
+    const native_spec = eth_spec.osaka.extend(.{ .native_contract = Native });
+    const Custom = RevisionValidatorFor(.osaka, native_spec, FeeChain, .{});
+    const Default = RevisionValidatorFor(.osaka, eth_spec.osaka, Vm.ethereum_chain, .{});
+
+    comptime {
+        std.debug.assert(Custom.BlockStf.Vm.Chain == FeeChain);
+        std.debug.assert(Custom.BlockStf.spec.native_contract == Native);
+        // No option-less entry points, and the instance is not optional.
+        std.debug.assert(@TypeOf(Custom.validate) == type);
+        std.debug.assert(@TypeOf(Custom.validateWithCapture) == type);
+        std.debug.assert(@FieldType(Custom.ValidationOptions, "native_contract") == *Native);
+        // The Ethereum path is the same type as before.
+        std.debug.assert(Default == RevisionValidator(.osaka));
+        std.debug.assert(Default.ValidationOptions == Options);
+    }
+
+    var native: Native = .{};
+    const result = try Custom.validateWithOptions(std.testing.allocator, .{
+        .chain_id = 1,
+        .block = .{
+            .parent_hash = @as([32]u8, @splat(0)),
+            .fee_recipient = address.Address.fromBytes(@as([20]u8, @splat(0))),
+            .state_root = @as([32]u8, @splat(0)),
+            .receipts_root = @as([32]u8, @splat(0)),
+            .logs_bloom = @as([256]u8, @splat(0)),
+            .prev_randao = 0,
+            .number = 1,
+            .gas_limit = 30_000_000,
+            .gas_used = 0,
+            .timestamp = 1,
+            .extra_data = &.{},
+            .base_fee_per_gas = 1,
+            .block_hash = @as([32]u8, @splat(0)),
+        },
+        .witness = .{},
+    }, .{ .native_contract = &native });
+    // An Osaka block without blob fields fails its shape before execution.
+    try std.testing.expectEqual(block_stf.Status.invalid_block_body, result.status);
+}
+
 test "shape rejection clears reused commit output" {
     const Amsterdam = Validator(@import("../eth/spec.zig").amsterdam);
     const invalid_block = input_mod.Block{
@@ -720,13 +834,9 @@ test "shape rejection clears reused commit output" {
 }
 
 test "stateless BAL witness precheck is an explicit Amsterdam option" {
-    try std.testing.expect(!shouldPrecheckBlockAccessListState(.amsterdam, .{}));
-    try std.testing.expect(shouldPrecheckBlockAccessListState(.amsterdam, .{
-        .precheck_block_access_list_state = true,
-    }));
-    try std.testing.expect(!shouldPrecheckBlockAccessListState(.prague, .{
-        .precheck_block_access_list_state = true,
-    }));
+    try std.testing.expect(!shouldPrecheckBlockAccessListState(.amsterdam, false));
+    try std.testing.expect(shouldPrecheckBlockAccessListState(.amsterdam, true));
+    try std.testing.expect(!shouldPrecheckBlockAccessListState(.prague, true));
 }
 
 test "recent block hash lookup rejects a missing authenticated ancestor" {

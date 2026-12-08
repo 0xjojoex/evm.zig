@@ -26,6 +26,8 @@ pub const Validator = validator.Validator;
 pub const ValidatorWithOptions = validator.ValidatorWithOptions;
 pub const RevisionValidator = validator.RevisionValidator;
 pub const RevisionValidatorWithOptions = validator.RevisionValidatorWithOptions;
+pub const RevisionValidatorFor = validator.RevisionValidatorFor;
+pub const ValidationOptionsFor = validator.OptionsFor;
 /// Validator variants for evmz's own test and conformance tooling, such as the
 /// EEST runner's oracle. Internal: not part of the package's API, and may
 /// change or disappear in any release.

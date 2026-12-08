@@ -80,6 +80,7 @@ pub fn ProgramType(
         pub const Executor = Engine.Executor;
         pub const PreludeContext = PreludeContextFor(error{});
         pub const TransactInput = Input;
+        pub const TransactOutput = Output;
 
         const Context = Engine.Context(Input);
         const Executed = Executor.Executed(Output);

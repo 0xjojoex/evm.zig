@@ -36,13 +36,15 @@ pub const TxStatus = execution.Status;
 /// resolve `Vm.Error` without evaluating the program binder.
 pub const TransactError = executor_module.errors.Error || error{Overflow};
 
-/// Caller input for one Ethereum family transaction. One shared definition
-/// serves every compiled VM; each VM re-exports it as `TransactInput`.
-const FamilyTransactInput = struct {
-    env: Env,
-    tx: transaction.Transaction,
-    progress: transaction.PreparationBlockProgress = .{},
-};
+/// Caller input for one transaction of type `Transaction`. Memoized per type,
+/// so every Ethereum VM shares one `TransactInput`.
+fn TransactInputFor(comptime Transaction: type) type {
+    return struct {
+        env: Env,
+        tx: Transaction,
+        progress: transaction.PreparationBlockProgress = .{},
+    };
+}
 
 pub const TxExecutionResult = transaction_result.Execution;
 pub const TxReceiptView = transaction_result.Receipt;
@@ -117,16 +119,96 @@ pub fn VmType(
     comptime WorldType: type,
     comptime options_value: CompileOptions,
 ) type {
+    return VmTypeWithChain(specification, WorldType, options_value, ethereum_chain);
+}
+
+/// The default chain: Ethereum's transactions and transition, unchanged.
+pub const ethereum_chain = struct {
+    pub const Transaction = transaction.Transaction;
+
+    pub fn Transition(comptime ExactEngine: type, comptime Ethereum: type) type {
+        _ = ExactEngine;
+        return Ethereum;
+    }
+};
+
+/// `VmWithOptions(spec, options)` whose transactions are a chain's own.
+/// Experimental.
+///
+/// `Chain` is a namespace. It declares `Transition(Engine, Ethereum)`, which
+/// returns a type with `transact(*Engine.Context(Ethereum.Input), Transaction)
+/// TransactError!TransitionOutcomeType(Output, Rejection)`, where `Output` is
+/// `Chain.Output` or, by default, `TxExecutionResult`.
+/// `Ethereum` is the default transition over the same input: a chain usually
+/// calls `Ethereum.prepare`, adjusts the settlement plan (an extra upfront fee,
+/// a different fee recipient), calls `Ethereum.transactPrepared`, and may then
+/// move balances through the context, such as a base-fee credit. The
+/// transaction stays open until `transact` returns, so those writes join its
+/// journal, receipt, and block. A transaction the chain runs itself, such as
+/// a deposit, must call `context.beginTransaction()` and then
+/// `context.runPrelude()` before any write and before returning `.completed`,
+/// so the block's before-transaction system calls run inside it, as they do
+/// for Ethereum's. Completing without an open transaction is asserted: a
+/// panic in safe builds, unchecked illegal behavior in unsafe ones.
+///
+/// `Chain.Transaction` and `Chain.Output` are optional and default to
+/// `transaction.Transaction` and `TxExecutionResult`. A chain `Output` embeds
+/// the Ethereum result as `execution: TxExecutionResult` and adds what its
+/// receipts need, such as an OP deposit's nonce. A chain that declares either
+/// also declares what the block driver needs to fold it:
+/// - `gasLimit(*const Transaction) u64`;
+/// - `blobGasUsed(*const Transaction) !u64`, or a plain `u64`;
+/// - `encodeReceipt(allocator, *const Transaction, *const Output, receipt,
+///   *const [256]u8 logs bloom) ![]u8`.
+///
+/// A chain whose blocks settle at their end, such as BSC's Parlia, declares
+/// `deferred(*const Transaction, Env) bool` and `finalize(context) !void`.
+/// Deferred transactions skip the block-gas precheck and the in-order fold;
+/// after every other payload transaction, and before withdrawals and the
+/// spec's end-of-block system calls, `finalize` runs them in body order with
+/// `context.transactNext()`, inspecting each with `context.next()`, and may
+/// edit state between them (`balance`, `nonce`, `addBalance`,
+/// `subtractBalance`, `setCode`). It returns `error.ChainRuleViolation` for a
+/// block that breaks the chain's rules and propagates `error.BlockTerminated`.
+/// Each must run exactly once. Such a chain binds validation only.
+///
+/// `eth.block_stf.Bind` runs a chain VM like any other; the chain's rules stay
+/// in `Chain`.
+pub fn VmWithChain(
+    comptime spec: engine_spec.Spec,
+    comptime options_value: CompileOptions,
+    comptime Chain: type,
+) type {
+    return VmTypeWithChain(spec, OpenWorld, options_value, Chain);
+}
+
+fn VmTypeWithChain(
+    comptime specification: engine_spec.Spec,
+    comptime WorldType: type,
+    comptime options_value: CompileOptions,
+    comptime ChainType: type,
+) type {
     return struct {
         const Self = @This();
         pub const spec = specification;
         pub const compile_options = options_value;
+        /// The chain this VM's transactions and block folding follow.
+        pub const Chain = ChainType;
 
+        const ChainTransaction = if (@hasDecl(ChainType, "Transaction"))
+            ChainType.Transaction
+        else
+            transaction.Transaction;
+        const ChainOutput = if (@hasDecl(ChainType, "Output"))
+            ChainType.Output
+        else
+            TxExecutionResult;
+        const Input = TransactInputFor(ChainTransaction);
         const ExactEngine = EngineType(spec, WorldType, options_value);
-        const Family = ExactEngine.EthereumTransition(FamilyTransactInput);
+        const Family = ChainType.Transition(ExactEngine, ExactEngine.EthereumTransition(Input));
         const Program = ExactEngine.Program(
-            FamilyTransactInput,
-            TxExecutionResult,
+            Input,
+            ChainOutput,
             transaction.validation.ValidationError,
             TransactError,
             Family,
@@ -136,11 +218,11 @@ pub fn VmType(
         pub const Executor = ExactEngine.Executor;
         pub const Init = Executor.Init;
         pub const Interpreter = interpreter.Interpreter(spec);
-        pub const Transaction = transaction.Transaction;
-        pub const TransactInput = FamilyTransactInput;
-        pub const Output = TxExecutionResult;
+        pub const Transaction = ChainTransaction;
+        pub const TransactInput = Input;
+        pub const Output = ChainOutput;
         pub const Rejection = transaction.validation.ValidationError;
-        pub const Executed = Executor.Executed(TxExecutionResult);
+        pub const Executed = Executor.Executed(ChainOutput);
         pub const Outcome = transaction.program.TransactOutcomeType(Executed, Rejection);
         pub const Error = TransactError;
         pub const BlockExecution = BlockExecutionType;

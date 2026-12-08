@@ -252,7 +252,12 @@ fn expectedExceptionMatches(result: block_stf.Result, expected: []const u8) bool
         .excess_blob_gas_mismatch => "BlockException.INCORRECT_EXCESS_BLOB_GAS",
         .block_access_list_hash_mismatch => "BlockException.INVALID_BAL_HASH",
         .block_hash_mismatch => "BlockException.INVALID_BLOCK_HASH",
-        .valid, .invalid_witness, .transaction_rejected => return false,
+        .valid,
+        .invalid_witness,
+        .transaction_rejected,
+        .chain_rule_violation,
+        .deferred_transaction_unconsumed,
+        => return false,
     };
     return tx_validation.exceptionNameMatches(name, expected);
 }
