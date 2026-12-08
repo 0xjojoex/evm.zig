@@ -80,6 +80,11 @@ Releases follow [the release policy](https://github.com/0xjojoex/evm.zig/blob/ma
   now asserts the hash in safe builds when the flag is set.
 - `MemoryStore.reader()` sets `loadCodeValidatesHash`: the store checks code
   against its hash when it is stored, so loading it no longer hashes it again.
+- The native BN254 backend no longer needs a C++ runtime: mcl builds in its
+  standalone mode, and the pairing check batches 16 pairs on the stack instead
+  of allocating. A C API host links `-levmz -lblst` with a C toolchain and
+  no longer needs `-lc++`. Native binaries and modules link libc++ only with
+  `-Dmcl-jit`, whose JIT still needs it.
 
 ### Fixed
 
