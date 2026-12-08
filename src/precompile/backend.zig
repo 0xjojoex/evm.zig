@@ -205,8 +205,21 @@ const NativeBackend = struct {
         const h_factor = hash_scalar.mul(s_inverse).toBytes(.big);
         const r_factor = r.mul(s_inverse).toBytes(.big);
         const recovered = P256.mulDoubleBasePublic(P256.basePoint, h_factor, public_key, r_factor, .big) catch return false;
-        const recovered_x = recovered.affineCoordinates().x.toBytes(.big);
-        return r.equivalent(p256ScalarFromWord(recovered_x));
+
+        // Accept when x(R) mod n == r. The point is projective, x(R) = X / Z,
+        // and x(R) < p < 2n, so x(R) is r or r + n; compare X with r * Z and
+        // (r + n) * Z instead of inverting Z. The identity, Z = 0, has no x and
+        // would match every r.
+        if (recovered.z.isZero()) return false;
+        const n = P256.scalar.field_order;
+        const r_fe = P256.Fe.fromBytes(input[32..64].*, .big) catch unreachable; // r < n < p
+        if (recovered.x.equivalent(r_fe.mul(recovered.z))) return true;
+        const r_word = std.mem.readInt(u256, input[32..64], .big);
+        if (r_word >= P256.Fe.field_order - n) return false;
+        var r_plus_n: [32]u8 = undefined;
+        std.mem.writeInt(u256, &r_plus_n, r_word + n, .big);
+        const r_plus_n_fe = P256.Fe.fromBytes(r_plus_n, .big) catch unreachable;
+        return recovered.x.equivalent(r_plus_n_fe.mul(recovered.z));
     }
 
     fn bls12Status(status_code: c_int) Status {
@@ -274,6 +287,68 @@ test "native KZG proof verification known answers" {
     const zero: [32]u8 = @splat(0);
     try std.testing.expectEqual(.ok, NativeBackend.kzgPointEvaluation(infinity, z, zero, infinity));
     try std.testing.expectEqual(.invalid, NativeBackend.kzgPointEvaluation(infinity, z, y, infinity));
+
+    // Constant polynomial 1: commitment G1, infinity proof, y = 1 at any z.
+    // A wrong y leaves only the commitment side of the check, and a
+    // non-infinity proof against C - [y]G1 = infinity only the proof side.
+    var g1: [48]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&g1, "97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb");
+    const one = @as([31]u8, @splat(0)) ++ [_]u8{0x01};
+    try std.testing.expectEqual(.ok, NativeBackend.kzgPointEvaluation(g1, z, one, infinity));
+    try std.testing.expectEqual(.invalid, NativeBackend.kzgPointEvaluation(g1, z, z, infinity));
+    try std.testing.expectEqual(.invalid, NativeBackend.kzgPointEvaluation(g1, zero, one, g1));
+}
+
+test "native BN254 pairing rejects G2 points outside the subgroup" {
+    if (build_options.profile != .native) return error.SkipZigTest;
+
+    // The twist group has order r(2p - r), with cofactor
+    // 2p - r = 10069 * 5864401 * 1875725156269 * a 54-digit prime. One point of
+    // each prime order and one of order 10069 r, so a check that only
+    // multiplies by part of the cofactor or by r fails here. EIP-197
+    // encoding: x.im, x.re, y.im, y.re.
+    const outside_points = [_]*const [256]u8{
+        // Order 10069.
+        "1feb4c0c1659105cf6447a839df61ed7faee8a51a97ff62a965d09a14ab34220" ++
+            "2755a549c5f847d7fe2ce75423b7b1cddea223d967422640429056f70a713903" ++
+            "2d95fbb46d4edb9e8dbc15db1381c61dd3b7f646c94dbd2e630f274d1ac55fd1" ++
+            "061b938fd99e298b217a61e06cfa223aa0273f99d0c85a180d036a6ec4d3d114",
+        // Order 10069 r.
+        "2531ba03743944b6c8d8c6945499f84b3025c75485b36ba29d1938dee5b023e6" ++
+            "0228468594c8a2b6f01cc6b923eb9e4188eb55f2aef8706ee8b0786794b4f401" ++
+            "2f00623a637c9865a5849ed0399e2a1714e3dd94e152f4217fddc453b8767075" ++
+            "169442aca629edd09d681c8a4e0b18bd11a5211ac226ac1f246f535f6e1ea6db",
+        // Order 5864401.
+        "1ed8736bc9688961b29cd1509cb7b8c7c01929ae92aede6ec4bd26c204d1e282" ++
+            "1aa2fc50565b54cbe2529347b91f0a208b204d945161c533f2cfa270536b5364" ++
+            "2ca1196204a3338cfa8d14b42b9c9659e930ece4afcd5b8152e52afab1685af1" ++
+            "1dc14ebd58dd1be06ef2c4282989cb24ec6e711b292f19bb8a9a0132f61f3861",
+        // Order 1875725156269.
+        "139152a0ece5a5b89217b90b88ed59d2d5bb15a5e93308126bbbfaed22b77697" ++
+            "008087f02fa8eeae7061d0c4d9dfedbb065a0c7f54d796b4533ae8239f9b3cf1" ++
+            "2c0cf933ed3066da8a52fa3891f9625080585ca3b4376b2229bd432f94336be8" ++
+            "10169434d7f8f6e78aeb1a17c72eed897df0b158e8516b0d6853ccd2bbc76a9f",
+        // Order 197620364512881247228717050342013327560683201906968909.
+        "240cc67994ee0a6169409a69567fb9f2637ab43eab3e77aae3c96aed8d5173b4" ++
+            "14dbaa2819e42094392dd2c72e720cec7ebdfb4df8e9ee1f5abb85067320bdfa" ++
+            "2684dfaa827542f09fad9b294767244bb0f354d2e27e93e33450085173c35249" ++
+            "2eef2a4c53d155dc00f6256271c7cd9e65280e793644f53d7c42c36418c683c1",
+    };
+    const generator = "198e9393920d483a7260bfb731fb5d25f1aa493335a9e71297e485b7aef312c2" ++
+        "1800deef121f1e76426a00665e5c4479674322d4f75edadd46debd5cd992f6ed" ++
+        "090689d0585ff075ec9e99ad690c3395bc4b313370b38ef355acdadcd122975b" ++
+        "12c85ea5db8c6deb4aab71808dcb408fe3d1e7690c43d37b4ce6cc0166fa7daa";
+
+    // Each pair is (G1 infinity, Q): the pairing is one whenever Q is valid.
+    var input: [192]u8 = @splat(0);
+    var output: [32]u8 = undefined;
+    _ = try std.fmt.hexToBytes(input[64..], generator);
+    try std.testing.expectEqual(.ok, try NativeBackend.bn254Pairing(std.testing.allocator, &input, &output));
+    try std.testing.expectEqual(1, output[31]);
+    for (outside_points) |point| {
+        _ = try std.fmt.hexToBytes(input[64..], point);
+        try std.testing.expectEqual(.invalid, try NativeBackend.bn254Pairing(std.testing.allocator, &input, &output));
+    }
 }
 
 const ZkvmBackend = struct {
@@ -571,6 +646,18 @@ fn blake2bCompress(rounds: u32, h: *[8]u64, m: *const [16]u64, t: [2]u64, final_
     v[13] ^= t[1];
     if (final_block) v[14] = ~v[14];
 
+    if (comptime (std.simd.suggestVectorLength(u64) orelse 1) >= 4) {
+        blake2bRoundsVector(rounds, &v, m);
+    } else {
+        blake2bRoundsScalar(rounds, &v, m);
+    }
+
+    for (h, 0..) |*word, j| {
+        word.* ^= v[j] ^ v[j + 8];
+    }
+}
+
+fn blake2bRoundsScalar(rounds: u32, v: *[16]u64, m: *const [16]u64) void {
     var i: u32 = 0;
     while (i < rounds) : (i += 1) {
         const sigma = blake2b_sigma[i % blake2b_sigma.len];
@@ -585,10 +672,45 @@ fn blake2bCompress(rounds: u32, h: *[8]u64, m: *const [16]u64, t: [2]u64, final_
             v[r.b] = std.math.rotr(u64, v[r.b] ^ v[r.c], 63);
         }
     }
+}
 
-    for (h, 0..) |*word, j| {
-        word.* ^= v[j] ^ v[j + 8];
+const Blake2bRow = @Vector(4, u64);
+
+/// The rounds with the state as four rows of four words: the column step
+/// mixes rows lane by lane, and rotating rows b, c and d by one, two and three
+/// lanes lines the diagonals up for the same step.
+fn blake2bRoundsVector(rounds: u32, v: *[16]u64, m: *const [16]u64) void {
+    var a: Blake2bRow = v[0..4].*;
+    var b: Blake2bRow = v[4..8].*;
+    var c: Blake2bRow = v[8..12].*;
+    var d: Blake2bRow = v[12..16].*;
+    var i: u32 = 0;
+    while (i < rounds) : (i += 1) {
+        const s = &blake2b_sigma[i % blake2b_sigma.len];
+        blake2bMixRows(&a, &b, &c, &d, .{ m[s[0]], m[s[2]], m[s[4]], m[s[6]] }, .{ m[s[1]], m[s[3]], m[s[5]], m[s[7]] });
+        b = @shuffle(u64, b, undefined, [4]i32{ 1, 2, 3, 0 });
+        c = @shuffle(u64, c, undefined, [4]i32{ 2, 3, 0, 1 });
+        d = @shuffle(u64, d, undefined, [4]i32{ 3, 0, 1, 2 });
+        blake2bMixRows(&a, &b, &c, &d, .{ m[s[8]], m[s[10]], m[s[12]], m[s[14]] }, .{ m[s[9]], m[s[11]], m[s[13]], m[s[15]] });
+        b = @shuffle(u64, b, undefined, [4]i32{ 3, 0, 1, 2 });
+        c = @shuffle(u64, c, undefined, [4]i32{ 2, 3, 0, 1 });
+        d = @shuffle(u64, d, undefined, [4]i32{ 1, 2, 3, 0 });
     }
+    v[0..4].* = a;
+    v[4..8].* = b;
+    v[8..12].* = c;
+    v[12..16].* = d;
+}
+
+inline fn blake2bMixRows(a: *Blake2bRow, b: *Blake2bRow, c: *Blake2bRow, d: *Blake2bRow, x: Blake2bRow, y: Blake2bRow) void {
+    a.* = a.* +% b.* +% x;
+    d.* = std.math.rotr(Blake2bRow, d.* ^ a.*, 32);
+    c.* = c.* +% d.*;
+    b.* = std.math.rotr(Blake2bRow, b.* ^ c.*, 24);
+    a.* = a.* +% b.* +% y;
+    d.* = std.math.rotr(Blake2bRow, d.* ^ a.*, 16);
+    c.* = c.* +% d.*;
+    b.* = std.math.rotr(Blake2bRow, b.* ^ c.*, 63);
 }
 
 const ripemd160_r1 = [80]usize{
