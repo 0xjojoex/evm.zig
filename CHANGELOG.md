@@ -92,6 +92,8 @@ Releases follow [the release policy](https://github.com/0xjojoex/evm.zig/blob/ma
   the root `build.zig.zon` instead of a hard-coded `0.0.0`. The new
   `version-check` step, which `ci` runs, and the EEST runner's tests compare
   both outputs with the manifest.
+- Builds for `x86_64-macos` with the default `native-keccak` (or an explicit
+  `.xkcp`) no longer fail to assemble XKCP's AVX2 and AVX-512 lanes for Mach-O.
 
 ## [0.1.0] - 2026-11-30
 

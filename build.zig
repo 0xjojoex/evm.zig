@@ -2056,7 +2056,7 @@ fn buildXkcpObject(
                 .flags = c_flags,
             });
             const asm_flags: []const []const u8 = if (target.result.os.tag == .macos)
-                &.{"-Wa,-defsym,old_gas_syntax=1"}
+                &.{ "-Wa,-defsym,old_gas_syntax=1", "-Wa,-defsym,no_plt=1" }
             else
                 &.{};
             module.addCSourceFile(.{
