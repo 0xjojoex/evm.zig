@@ -68,7 +68,11 @@ pub const CatalogBranch = struct {
     value: ?[]const u8,
 
     comptime {
-        std.debug.assert(@sizeOf(CatalogBranch) == 144);
+        std.debug.assert(@sizeOf(CatalogBranch) == switch (@sizeOf(usize)) {
+            8 => 144,
+            4 => 136,
+            else => @compileError("evmz supports 32- and 64-bit targets"),
+        });
         std.debug.assert(@alignOf(CatalogBranch) == 8);
     }
 };

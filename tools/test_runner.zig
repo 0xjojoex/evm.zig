@@ -11,6 +11,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+/// WASI has no `mmap`, so the leak checker sits on the wasm memory allocator there.
+const page_allocator = if (builtin.cpu.arch.isWasm()) std.heap.wasm_allocator else std.heap.page_allocator;
+
 const Io = std.Io;
 
 const border: [60]u8 = @splat('=');
@@ -47,7 +50,8 @@ pub fn main(init: std.process.Init) !void {
     // only affects this run, never the compiled binary.
     var argv_filters: std.ArrayList([]const u8) = .empty;
     defer argv_filters.deinit(gpa);
-    var arg_it = std.process.Args.Iterator.init(init.minimal.args);
+    var arg_it = try std.process.Args.Iterator.initAllocator(init.minimal.args, gpa);
+    defer arg_it.deinit();
     _ = arg_it.skip();
     while (arg_it.next()) |arg| try argv_filters.append(gpa, arg);
 
@@ -60,7 +64,7 @@ pub fn main(init: std.process.Init) !void {
         }
 
         current_test = name;
-        std.testing.allocator_instance = .init(std.heap.page_allocator, .{ .canary = 0xc3a701ba, .check_write_after_free = true });
+        std.testing.allocator_instance = .init(page_allocator, .{ .canary = 0xc3a701ba, .check_write_after_free = true });
         const start = Io.Clock.awake.now(io);
         const result = t.func();
         const ns: u64 = @intCast(start.durationTo(Io.Clock.awake.now(io)).toNanoseconds());

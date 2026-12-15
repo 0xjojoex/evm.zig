@@ -144,7 +144,11 @@ pub const Result = struct {
     }
 
     comptime {
-        std.debug.assert(@sizeOf(Result) == 64);
+        std.debug.assert(@sizeOf(Result) == switch (@sizeOf(usize)) {
+            8 => 64,
+            4 => 56,
+            else => @compileError("evmz supports 32- and 64-bit targets"),
+        });
         std.debug.assert(@alignOf(Result) == 8);
     }
 };

@@ -360,7 +360,7 @@ test "BlockSTF BAL differential matches first rejected transaction and blob cap"
         },
         .{ .max_in_flight = 2 },
         .{
-            .lane_allocator = std.heap.smp_allocator,
+            .lane_allocator = std.heap.c_allocator,
             .state_reader = parallel_rejected_reader,
         },
     );

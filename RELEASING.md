@@ -58,6 +58,13 @@ dependency argument the package does not declare, so a misspelt option has no
 effect and reports no error; kebab-case names need quoting, as in
 `.@"native-keccak" = .std`.
 
+The only supported wasm target is `wasm32-wasi` with the `tail_call` CPU
+feature, such as `-Dcpu=generic+tail_call`; the `Build` workflow runs the unit,
+package, and C API tests for it under wasmtime. The interpreter needs
+guaranteed tail calls, and the native providers are C that needs libc, so a
+build with `core` on fails at configure time for any other wasm target.
+`core = false` builds for any target.
+
 `frame-pointers` applies to the exported Zig `evmz` module as well as the C
 library: by default `debug` and `safe` builds keep frame pointers and `fast`
 and `small` builds omit them.

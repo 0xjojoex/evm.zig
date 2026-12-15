@@ -550,7 +550,7 @@ const HeaderChain = struct {
         if (number < first_number) return error.InvalidWitness;
         const offset = number - first_number;
         if (offset >= self.headers.len) return error.InvalidWitness;
-        const header = self.headers[offset];
+        const header = self.headers[@intCast(offset)];
         if (header.number != number) return error.InvalidWitness;
         return uint256.fromBytes32(&header.hash);
     }
@@ -862,7 +862,7 @@ test "witness node bound scales with gas and keeps a gas-free floor" {
         maxWitnessStateNodes(60_000_000),
     );
     try std.testing.expectEqual(
-        @as(usize, (std.math.maxInt(u64) / bal.item_cost + gas_free_witness_keys) * max_witness_nodes_per_key),
+        std.math.lossyCast(usize, (std.math.maxInt(u64) / bal.item_cost + gas_free_witness_keys) * max_witness_nodes_per_key),
         maxWitnessStateNodes(std.math.maxInt(u64)),
     );
 }

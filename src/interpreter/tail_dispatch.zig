@@ -1400,8 +1400,10 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
         /// Largest byte size whose per-word and per-byte gas below stays in
         /// `i64` with plain arithmetic: `size + 31` fits, and `8 * size` fits.
         /// Anything above it cannot be paid for, so it halts out of gas the
-        /// same way the checked arithmetic did.
-        const max_word_gas_size: usize = @intCast(@divFloor(std.math.maxInt(i64), 8) - 31);
+        /// same way the checked arithmetic did. It is a `u64` so the cutoff,
+        /// and with it every gas result, is the same on every target; a
+        /// 32-bit `usize` never reaches it.
+        const max_word_gas_size: u64 = @divFloor(std.math.maxInt(i64), 8) - 31;
 
         inline fn sizeGas(comptime per_word: i64, comptime per_byte: i64, size: usize, ip: [*]const u8, sp: [*]u256, gas: i64, ctx: *Context) ?i64 {
             if (size > max_word_gas_size) {
@@ -1409,7 +1411,7 @@ pub fn Dispatch(comptime spec: Spec, comptime cfg: struct {
                 _ = halt(ctx, ip, sp, gas, .out_of_gas);
                 return null;
             }
-            const words: i64 = @intCast((size + 31) / 32);
+            const words: i64 = @intCast((@as(u64, size) + 31) / 32);
             return per_word * words + per_byte * @as(i64, @intCast(size));
         }
 

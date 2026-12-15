@@ -254,7 +254,11 @@ pub const ExecutionResult = struct {
     output_data: []u8,
 
     comptime {
-        std.debug.assert(@sizeOf(ExecutionResult) == 64);
+        std.debug.assert(@sizeOf(ExecutionResult) == switch (@sizeOf(usize)) {
+            8 => 64,
+            4 => 56,
+            else => @compileError("evmz supports 32- and 64-bit targets"),
+        });
     }
 
     pub fn status(self: ExecutionResult) Status {

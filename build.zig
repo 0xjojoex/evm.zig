@@ -90,6 +90,7 @@ pub fn build(b: *std.Build) void {
         _ = createPackageModules(b, target, optimize, null, true);
         return;
     }
+    checkWasmTarget(target);
     const profile = b.option(Profile, "profile", "Build profile") orelse .native;
     const is_native_profile = profile == .native;
     const requested_native_keccak = b.option(
@@ -282,6 +283,7 @@ pub fn build(b: *std.Build) void {
     const tidy_step = addTidy(b);
     const fmt_step = addFmtCheck(b);
     const check_guest_elf_tests = addCheckGuestElf(b);
+    const check_wasm_bswap_tests = addCheckWasmBswapTests(b);
     const check_zisk_failure_status_tests = addCheckZiskFailureStatus(b);
 
     const debug_cli_mod = b.createModule(.{
@@ -409,6 +411,7 @@ pub fn build(b: *std.Build) void {
         .omit_frame_pointer = omit_frame_pointer,
         .pic = if (pic) true else null,
         .blst_lib = native_precompile_deps.blst_lib,
+        .precompiles = native_precompile_deps.object,
     });
     const ci_step = b.step("ci", "Run deterministic pull-request verification");
     ci_step.dependOn(&core_check.step);
@@ -423,6 +426,7 @@ pub fn build(b: *std.Build) void {
     ci_step.dependOn(tests.packages);
     ci_step.dependOn(c_api_test_step);
     ci_step.dependOn(check_guest_elf_tests);
+    ci_step.dependOn(check_wasm_bswap_tests);
     ci_step.dependOn(check_zisk_failure_status_tests);
     ci_step.dependOn(tidy_step);
     ci_step.dependOn(fmt_step);
@@ -737,6 +741,22 @@ const TestForks = enum { head, dev, all };
 /// Each revision is one exact engine, so the default keeps the archive small.
 const CApiRevisions = enum { recent, all };
 
+/// The interpreter dispatches through guaranteed tail calls, and the native
+/// providers are C that needs libc, so the one wasm target evmz supports is
+/// wasm32-wasi with the `tail_call` feature. `core = false` builds anywhere.
+fn checkWasmTarget(target: std.Build.ResolvedTarget) void {
+    const info = target.result;
+    if (!info.cpu.arch.isWasm()) return;
+    if (info.cpu.arch != .wasm32 or info.os.tag != .wasi) std.process.fatal(
+        "evmz supports wasm only as wasm32-wasi, not {t}-{t}; use -Dcore=false for the RLP, MPT, and SSZ modules",
+        .{ info.cpu.arch, info.os.tag },
+    );
+    if (!info.cpu.has(.wasm, .tail_call)) std.process.fatal(
+        "evmz on wasm32 needs the tail_call feature, such as -Dcpu=generic+tail_call",
+        .{},
+    );
+}
+
 /// `auto` picks the measured-faster backend for the target; an explicit choice
 /// is honored, or the build fails where it cannot be. The zkVM profile routes
 /// Keccak through its accelerators, so it ignores the option.
@@ -848,6 +868,10 @@ fn createEvmzModule(b: *std.Build, config: EvmzModuleConfig) *std.Build.Module {
         .pic = if (config.guest) false else config.pic,
         .omit_frame_pointer = config.omit_frame_pointer,
         .error_tracing = if (config.guest) false else null,
+        // LLVM emits an invalid `return_call` when a stack-protector check
+        // meets a wasm tail call. Wasm keeps return addresses off linear
+        // memory, so the protector guards little there.
+        .stack_protector = if (config.target.result.cpu.arch.isWasm()) false else null,
     };
     const module = if (config.exported)
         b.addModule("evmz", options)
@@ -876,6 +900,8 @@ const CApiConfig = struct {
     omit_frame_pointer: bool,
     pic: ?bool,
     blst_lib: *std.Build.Step.Compile,
+    /// An archive of its own only on wasm; elsewhere it is inside `libevmz`.
+    precompiles: *std.Build.Step.Compile,
 };
 
 /// `libevmz`, the C session ABI declared in `include/evmz/evmz.h`.
@@ -883,7 +909,8 @@ const CApiConfig = struct {
 /// `zig build c-api` installs the static archive, `libblst`, and the header.
 /// The archive holds evmz, compiler-rt, and every native provider except blst,
 /// which is its own archive: a host links `-levmz -lblst`, plus libc++ when
-/// built with `-Dmcl-jit`. Returns the step that tests the ABI.
+/// built with `-Dmcl-jit`. On wasm the precompile providers are a third
+/// archive, `-lnative-precompiles`. Returns the step that tests the ABI.
 fn addCApi(b: *std.Build, config: CApiConfig) *std.Build.Step {
     const header_path = b.path("include/evmz/evmz.h");
     const options = b.addOptions();
@@ -942,7 +969,9 @@ fn addCApi(b: *std.Build, config: CApiConfig) *std.Build.Step {
 
     const install_step = b.step("c-api", "Build and install libevmz and its C header");
     install_step.dependOn(&b.addInstallArtifact(lib, .{ .dest_dir = .disabled }).step);
-    for ([_]*std.Build.Step.Compile{ lib, config.blst_lib }) |archive| {
+    for ([_]*std.Build.Step.Compile{ lib, config.blst_lib, config.precompiles }) |archive| {
+        // Outside wasm the precompile providers are an object inside `libevmz`.
+        if (archive.kind != .lib) continue;
         const pad = b.addRunArtifact(pad_archive);
         pad.addArtifactArg(archive);
         const padded = pad.addOutputFileArg(archive.out_filename);
@@ -1035,6 +1064,15 @@ fn addTests(b: *std.Build, config: TestConfig) TestSteps {
         .test_runner = test_runner,
     });
     native_all_tests.use_llvm = true;
+    if (config.target.result.cpu.arch.isWasm()) {
+        // The same compile also writes its optimized IR; the check reads it.
+        const check = addCheckWasmBswap(b);
+        check.addFileArg(native_all_tests.getEmittedLlvmIr());
+        b.step(
+            "wasm-bswap-check",
+            "Reject byte swaps LLVM miscompiles on wasm in the all-forks test build",
+        ).dependOn(&check.step);
+    }
     const native_all_step = b.step(
         "test-evmz-native-all",
         "Run native-profile evmz tests with the full fork matrix",
@@ -1702,6 +1740,34 @@ fn addCheckGuestElf(b: *std.Build) *std.Build.Step {
     return &b.addRunArtifact(tests).step;
 }
 
+/// LLVM 22 can miscompile a byte swap wider than 64 bits that is not a whole
+/// number of 64-bit words on wasm; `tools/check_wasm_bswap.zig` rejects IR
+/// that contains one.
+fn addCheckWasmBswap(b: *std.Build) *std.Build.Step.Run {
+    const module = b.createModule(.{
+        .root_source_file = b.path("tools/check_wasm_bswap.zig"),
+        .target = b.graph.host,
+        .optimize = .safe,
+    });
+    const executable = b.addExecutable(.{
+        .name = "check-wasm-bswap",
+        .root_module = module,
+    });
+    return b.addRunArtifact(executable);
+}
+
+fn addCheckWasmBswapTests(b: *std.Build) *std.Build.Step {
+    const tests = b.addTest(.{
+        .name = "check-wasm-bswap-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/check_wasm_bswap.zig"),
+            .target = b.graph.host,
+            .optimize = .safe,
+        }),
+    });
+    return &b.addRunArtifact(tests).step;
+}
+
 fn addCheckZiskFailureStatus(b: *std.Build) *std.Build.Step {
     const module = b.createModule(.{
         .root_source_file = b.path("tools/check_zisk_failure_status.zig"),
@@ -2162,7 +2228,7 @@ fn addPrecompileNative(
     if (deps.link_libcpp) module.link_libcpp = true;
     module.addIncludePath(b.path("src/precompile"));
     module.addImport("precompile_c", deps.bindings);
-    module.addObject(deps.object);
+    if (deps.object.kind == .lib) module.linkLibrary(deps.object) else module.addObject(deps.object);
     module.linkLibrary(deps.blst_lib);
 }
 
@@ -2224,14 +2290,17 @@ fn buildNativePrecompileObject(
     module.addCSourceFile(.{ .file = b.path("src/precompile/bn254.cpp"), .flags = mcl_flags });
     module.addCSourceFile(.{ .file = mcl_dep.path("src/fp.cpp"), .flags = mcl_flags });
     module.addCSourceFile(.{ .file = mcl_dep.path("src/bn_c256.cpp"), .flags = mcl_flags });
-    module.addCSourceFile(.{ .file = mcl_dep.path("src/base64.ll"), .flags = mcl_flags });
-    module.addCSourceFile(.{ .file = mcl_dep.path("src/bint64.ll"), .flags = mcl_flags });
+    // mcl's config.hpp switches to 32-bit limbs on wasm, so its IR must match.
+    const wasm = target.result.cpu.arch.isWasm();
+    module.addCSourceFile(.{ .file = mcl_dep.path(if (wasm) "src/base32.ll" else "src/base64.ll"), .flags = mcl_flags });
+    module.addCSourceFile(.{ .file = mcl_dep.path(if (wasm) "src/bint32.ll" else "src/bint64.ll"), .flags = mcl_flags });
     module.addCSourceFile(.{ .file = b.path("src/precompile/bls12.c"), .flags = c_flags });
     module.addCSourceFile(.{ .file = b.path("src/precompile/kzg.c"), .flags = c_flags });
-    return b.addObject(.{
-        .name = if (pic == true) "native-precompiles-pic" else "native-precompiles",
-        .root_module = module,
-    });
+    const name = if (pic == true) "native-precompiles-pic" else "native-precompiles";
+    // wasm-ld drops mcl's symbols from a relocatable object, so wasm links
+    // the providers as an archive instead.
+    if (wasm) return b.addLibrary(.{ .name = name, .linkage = .static, .root_module = module });
+    return b.addObject(.{ .name = name, .root_module = module });
 }
 
 // BLST must stay a static library: folding assembly.S into the relocatable
