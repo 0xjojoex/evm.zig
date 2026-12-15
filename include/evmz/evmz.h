@@ -51,6 +51,8 @@
  * Link both archives with a C toolchain: `-levmz -lblst`. They need only libc;
  * no C++ runtime. A build with `-Dmcl-jit` also needs LLVM's C++ runtime,
  * `-lc++`: it refers to libc++'s `std::__1`, so GNU libstdc++ is no substitute.
+ * A wasm32-wasi build also installs `libnative-precompiles.a`; link it too:
+ * `-levmz -lnative-precompiles -lblst`.
  */
 
 #include <stddef.h>

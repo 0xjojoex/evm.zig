@@ -583,7 +583,7 @@ test "SSZ sparse Merkleization uses precomputed zero roots" {
     _ = try merkleizeWith(
         CountingContext{ .calls = &calls },
         &.{first},
-        @as(usize, 1) << 40,
+        1 << 40,
     );
 
     // Only the forty populated-path branches reach the runtime hash provider.

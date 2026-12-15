@@ -435,7 +435,7 @@ test "BlockSTF checked produce and apply decode raw bytes once for execution and
         },
         .{ .max_in_flight = 1 },
         .{
-            .lane_allocator = std.heap.smp_allocator,
+            .lane_allocator = std.heap.c_allocator,
             .state_reader = parallel_reader,
         },
     );
@@ -569,7 +569,7 @@ test "BlockSTF parallel lane ignores BLOCKHASH capability absent from canonical 
         },
         .{ .max_in_flight = 1 },
         .{
-            .lane_allocator = std.heap.smp_allocator,
+            .lane_allocator = std.heap.c_allocator,
             .state_reader = concurrent_reader,
             .block_hash_source = .initAssumeSafe(extra_source.source()),
         },
@@ -644,7 +644,7 @@ test "BlockSTF parallel BAL lane preserves serial truth across strategies" {
             },
             .{ .max_in_flight = max_in_flight },
             .{
-                .lane_allocator = std.heap.smp_allocator,
+                .lane_allocator = std.heap.c_allocator,
                 .state_reader = concurrent_reader,
             },
         );
@@ -682,7 +682,7 @@ test "BlockSTF parallel BAL lane preserves serial truth across strategies" {
             .bal_differential = &fallback_report,
         },
         .{ .max_in_flight = 2 },
-        .{ .lane_allocator = std.heap.smp_allocator },
+        .{ .lane_allocator = std.heap.c_allocator },
     );
     try std.testing.expectEqual(block_stf.Status.valid, fallback.status);
     try std.testing.expectEqual(bal.DifferentialStatus.matched, fallback_report.status);
@@ -714,7 +714,7 @@ test "BlockSTF parallel BAL lane preserves serial truth across strategies" {
         },
         .{ .max_in_flight = 2, .submission = .concurrent },
         .{
-            .lane_allocator = std.heap.smp_allocator,
+            .lane_allocator = std.heap.c_allocator,
             .state_reader = concurrent_reader,
         },
     );

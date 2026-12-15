@@ -16,7 +16,11 @@ len: u16 = 0,
 const Stack = @This();
 
 comptime {
-    std.debug.assert(@sizeOf(Stack) == 16);
+    std.debug.assert(@sizeOf(Stack) == switch (@sizeOf(usize)) {
+        8 => 16,
+        4 => 12,
+        else => @compileError("evmz supports 32- and 64-bit targets"),
+    });
 }
 
 pub fn init(words: []u256, base_word: u32) Stack {

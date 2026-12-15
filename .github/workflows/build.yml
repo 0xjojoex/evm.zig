@@ -234,3 +234,47 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: zig build -Dtarget="${TARGET}" -Doptimize=fast --summary all
+
+  wasm32-wasi-test:
+    name: wasm32-wasi tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    env:
+      WASMTIME_VERSION: 41.0.0
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+          use-cache: ${{ github.event_name != 'pull_request' }}
+          cache-size-limit: 512
+          cache-key: wasm32-wasi
+
+      - name: Install wasmtime
+        run: |
+          curl -sSfL "https://github.com/bytecodealliance/wasmtime/releases/download/v${WASMTIME_VERSION}/wasmtime-v${WASMTIME_VERSION}-x86_64-linux.tar.xz" \
+            | tar -xJ -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/wasmtime-v${WASMTIME_VERSION}-x86_64-linux" >> "$GITHUB_PATH"
+
+      # An LLVM wasm Debug build of the whole test binary needs more memory
+      # than a runner has, so the tests build ReleaseSafe, one at a time.
+      # wasm-bswap-check reads the IR of that same build: LLVM 22 miscompiles
+      # some wide byte swaps on wasm, and a passing test cannot rule them out.
+      - name: Run wasm32-wasi tests
+        run: >-
+          zig build
+          test-evmz-native-all
+          wasm-bswap-check
+          test-packages
+          c-api-test
+          -Dtarget=wasm32-wasi
+          -Dcpu=generic+tail_call+bulk_memory+simd128
+          -Doptimize=ReleaseSafe
+          -fwasmtime
+          -j1
+          --summary all

@@ -14,6 +14,17 @@ Releases follow [the release policy](https://github.com/0xjojoex/evm.zig/blob/ma
 
 ### Added
 
+- `wasm32-wasi` with the `tail_call` CPU feature is a supported target, with
+  every precompile on its native provider and the C API; CI runs the unit,
+  package, and C API tests under wasmtime. Gas results match 64-bit targets.
+  Other wasm targets, and wasm32 without `tail_call`, fail at configure time
+  unless `core = false`. A wasm32 C API host also links
+  `-lnative-precompiles`. wasm modules build without the stack protector,
+  which LLVM cannot combine with wasm tail calls. LLVM 22 miscompiles byte
+  swaps wider than 64 bits that are not whole 64-bit words on wasm, so
+  `uint256.fromBytes` swaps 64-bit words and CI rejects a wasm build whose IR
+  contains such a swap. Code a consumer compiles into the same module is not
+  covered.
 - Full-block replay over a custom spec and chain.
   `stateless.RevisionValidatorFor(revision, spec, Chain, options)` validates a
   block from a witness on `revision`'s header lineage (Prague or Osaka) while

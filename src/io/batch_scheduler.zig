@@ -88,6 +88,12 @@ test "reverse task completion is visited in item order" {
         std.testing.io,
         Worker.run,
     );
+    // Without threads no task can wait on another, so concurrent submission
+    // falls back before submitting anything.
+    if (@import("builtin").single_threaded) {
+        try std.testing.expectEqual(Result{ .concurrency_unavailable = 0 }, result);
+        return;
+    }
     try std.testing.expect(result == .completed);
     for (&items) |*item| Worker.visit({}, item);
     try std.testing.expectEqualSlices(usize, &.{ 1, 0 }, &shared.completion_order);

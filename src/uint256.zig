@@ -26,7 +26,12 @@ pub inline fn fromBytes(bytes: anytype) u256 {
     const len = @typeInfo(@TypeOf(bytes.*)).array.len;
     var wire: [32]u8 = @splat(0);
     wire[32 - len ..].* = bytes.*;
-    return fromBytes32(&wire);
+    // Four 64-bit swaps, not `fromBytes32`'s one 256-bit swap: LLVM narrows
+    // that to the input's width, and LLVM 22 miscompiles a swap such as
+    // `i160` on wasm. `zig build wasm-bswap-check` keeps such swaps out.
+    var value: u256 = undefined;
+    readBytes32Into(&wire, &value);
+    return value;
 }
 
 pub inline fn toBytes32(value: u256) [32]u8 {

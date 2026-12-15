@@ -132,7 +132,11 @@ pub const Catalog = struct {
         }
 
         comptime {
-            std.debug.assert(@sizeOf(Node) == 32);
+            std.debug.assert(@sizeOf(Node) == switch (@sizeOf(usize)) {
+                8 => 32,
+                4 => 24,
+                else => @compileError("evmz supports 32- and 64-bit targets"),
+            });
         }
     };
 

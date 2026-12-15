@@ -2878,7 +2878,7 @@ test "state fixtures reach their post-state through the C ABI" {
     var counts: std.EnumArray(StateVector, usize) = .initFill(0);
     while (try walker.next(io)) |entry| {
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".json")) continue;
-        var arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(std.heap.c_allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const bytes = try root.readFileAlloc(io, entry.path, arena, .limited(1 << 30));

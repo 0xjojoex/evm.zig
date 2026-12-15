@@ -617,7 +617,7 @@ test "SSZ sparse high-limit list HTR reuses zero roots" {
             return (hash_context.StdSha256Context{}).hash64(input);
         }
     };
-    const Values = @import("../list/fixed_list.zig").List(u64, @as(usize, 1) << 40);
+    const Values = @import("../list/fixed_list.zig").List(u64, 1 << 40);
     const values = [_]u64{1};
     var calls: usize = 0;
 

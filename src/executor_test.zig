@@ -365,17 +365,18 @@ test "CREATE initcode preparation remains execution-local" {
     try std.testing.expectEqual(@as(usize, 0), pool.count());
 }
 
-/// MSTORE8 sizes memory to 4 KiB of zero initcode; each CREATE deploys from it.
-fn createLoopCode(comptime creates: usize) [5 + creates * 7 + 1]u8 {
+/// MSTORE8 sizes memory to 4 KiB of zero initcode; each of `creates` CREATEs
+/// deploys from it. STOP pads the code to `slots` CREATEs, so contracts with
+/// different counts prepare the same number of bytes.
+fn createLoopCode(comptime creates: usize, comptime slots: usize) [5 + slots * 7 + 1]u8 {
     const Op = evmz.Opcode;
-    var code: [5 + creates * 7 + 1]u8 = undefined;
+    var code: [5 + slots * 7 + 1]u8 = @splat(Op.STOP.toByte());
     code[0..5].* = .{ Op.PUSH0.toByte(), Op.PUSH2.toByte(), 0x0f, 0xff, Op.MSTORE8.toByte() };
     for (0..creates) |index| code[5 + index * 7 ..][0..7].* = .{
         Op.PUSH2.toByte(), 0x10,              0x00,
         Op.PUSH0.toByte(), Op.PUSH0.toByte(), Op.CREATE.toByte(),
         Op.POP.toByte(),
     };
-    code[code.len - 1] = Op.STOP.toByte();
     return code;
 }
 
@@ -385,8 +386,10 @@ test "CREATE initcode scratch does not grow with the number of creates" {
     const once = evmz.addr(0xbbbb);
     const many = evmz.addr(0xcccc);
     const execution_context = testExecutionContext(sender, 10_000_000);
-    const once_code = createLoopCode(1);
-    const many_code = createLoopCode(8);
+    // Equal code lengths keep the prepared outer code's scratch identical, so
+    // the comparison sees only what the CREATEs add.
+    const once_code = createLoopCode(1, 8);
+    const many_code = createLoopCode(8, 8);
 
     var executor = Latest.Executor.init(std.testing.allocator, .{});
     defer executor.deinit();

@@ -39,7 +39,11 @@ pub const FrameResult = struct {
     output_data: []u8,
 
     comptime {
-        std.debug.assert(@sizeOf(FrameResult) == 64);
+        std.debug.assert(@sizeOf(FrameResult) == switch (@sizeOf(usize)) {
+            8 => 64,
+            4 => 56,
+            else => @compileError("evmz supports 32- and 64-bit targets"),
+        });
     }
 
     pub fn status(self: FrameResult) Status {
@@ -230,15 +234,28 @@ pub const CallFrame = struct {
     jumpdest_masks: [*]const usize = Bytecode.View.empty.jumpdest_masks,
 
     comptime {
-        std.debug.assert(@sizeOf(CallFrame) == 192);
+        // The 64-bit layout is tuned by the VM-loop benchmarks. The 32-bit
+        // layout is the compiler's own order; it is pinned so a change shows
+        // up in review, not because it was measured.
+        const Layout = struct {
+            size: usize,
+            state: usize,
+            host: usize,
+            msg: usize,
+            execution_context: usize,
+            stack: usize,
+            memory: usize,
+            gas_left: usize,
+        };
+        const expected: Layout = switch (@sizeOf(usize)) {
+            8 => .{ .size = 192, .state = 0, .host = 16, .msg = 24, .execution_context = 32, .stack = 40, .memory = 56, .gas_left = 104 },
+            4 => .{ .size = 120, .state = 40, .host = 48, .msg = 52, .execution_context = 56, .stack = 60, .memory = 72, .gas_left = 0 },
+            else => @compileError("evmz supports 32- and 64-bit targets"),
+        };
+        std.debug.assert(@sizeOf(CallFrame) == expected.size);
         std.debug.assert(@alignOf(CallFrame) == 8);
-        std.debug.assert(@offsetOf(CallFrame, "state") == 0);
-        std.debug.assert(@offsetOf(CallFrame, "host") == 16);
-        std.debug.assert(@offsetOf(CallFrame, "msg") == 24);
-        std.debug.assert(@offsetOf(CallFrame, "execution_context") == 32);
-        std.debug.assert(@offsetOf(CallFrame, "stack") == 40);
-        std.debug.assert(@offsetOf(CallFrame, "memory") == 56);
-        std.debug.assert(@offsetOf(CallFrame, "gas_left") == 104);
+        for (std.meta.fieldNames(Layout)[1..]) |name|
+            std.debug.assert(@offsetOf(CallFrame, name) == @field(expected, name));
     }
 
     pub fn init(
@@ -604,7 +621,11 @@ pub const CallFrameSlot = struct {
     msg: Host.Message = undefined,
 
     comptime {
-        std.debug.assert(@sizeOf(CallFrameSlot) == 33376);
+        std.debug.assert(@sizeOf(CallFrameSlot) == switch (@sizeOf(usize)) {
+            8 => 33376,
+            4 => 33280,
+            else => @compileError("evmz supports 32- and 64-bit targets"),
+        });
         std.debug.assert(@offsetOf(CallFrameSlot, "stack_storage") == 0);
         std.debug.assert(@offsetOf(CallFrameSlot, "io_storage") == @sizeOf(Stack.Storage));
         std.debug.assert(@offsetOf(CallFrameSlot, "msg") == @offsetOf(CallFrameSlot, "io_storage") + @sizeOf(frame_io.Slot));
@@ -1326,4 +1347,56 @@ fn OwnedCallFrameType(comptime spec: Spec) type {
             return Interpreter(spec).init(self.frame);
         }
     };
+}
+
+test "memory operands at the 32-bit boundary halt out of gas on every target" {
+    // A 64-bit target charges these for memory expansion; a 32-bit target
+    // cannot represent them and halts at conversion. Expanding to 4 GiB costs
+    // more than 2^45 gas, so with 2^44 gas both must halt out of gas with all
+    // gas consumed.
+    const cases = [_]struct {
+        name: []const u8,
+        code: []const u8,
+    }{
+        .{ .name = "MLOAD offset 2^32", .code = &evmz.t.bytecode(.{ .PUSH5, 0x01, 0x00, 0x00, 0x00, 0x00, .MLOAD }) },
+        .{ .name = "MLOAD offset 2^32 - 32", .code = &evmz.t.bytecode(.{ .PUSH4, 0xff, 0xff, 0xff, 0xe0, .MLOAD }) },
+        .{ .name = "MSTORE8 offset 2^32 - 1", .code = &evmz.t.bytecode(.{
+            .PUSH0, .PUSH4, 0xff, 0xff, 0xff, 0xff, .MSTORE8,
+        }) },
+        .{ .name = "KECCAK256 size 2^32 - 1", .code = &evmz.t.bytecode(.{
+            .PUSH4, 0xff, 0xff, 0xff, 0xff, .PUSH0, .KECCAK256,
+        }) },
+        .{ .name = "KECCAK256 size 2^32", .code = &evmz.t.bytecode(.{
+            .PUSH5, 0x01, 0x00, 0x00, 0x00, 0x00, .PUSH0, .KECCAK256,
+        }) },
+        .{ .name = "CALLDATACOPY size 2^32 - 16", .code = &evmz.t.bytecode(.{
+            .PUSH4, 0xff, 0xff, 0xff, 0xf0, .PUSH0, .PUSH0, .CALLDATACOPY,
+        }) },
+    };
+
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.name});
+        var bytecode = try evmz.Bytecode.init(std.testing.allocator, case.code);
+        defer bytecode.deinit(std.testing.allocator);
+
+        var mock_host = evmz.t.MockHost.init(std.testing.allocator, null);
+        defer mock_host.deinit();
+        var host = mock_host.host();
+        var msg = evmz.t.defaultMessage();
+        msg.gas = 1 << 44;
+        var frame = try Latest.Interpreter.OwnedCallFrame.init(std.testing.allocator, .{
+            .host = &host,
+            .execution_context = &mock_host.execution_context,
+            .msg = &msg,
+            .source = .{ .bytecode = bytecode.view() },
+        });
+        defer frame.deinit();
+        var interpreter = frame.interpreter();
+
+        const result = try interpreter.execute();
+
+        try std.testing.expectEqual(Status.out_of_gas, result.status());
+        try std.testing.expectEqual(FrameHalt.out_of_gas, result.halt);
+        try std.testing.expectEqual(@as(i64, 0), result.gas_left);
+    }
 }
